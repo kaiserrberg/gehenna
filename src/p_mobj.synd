@@ -1,0 +1,144 @@
+// Making, removing and re-dressing objects and the gun in the hands.
+// Ported from p_mobj.c and p_pspr.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+//
+// A state may carry an action, and an action may change states again. The actions live in a module
+// above this one, so whoever may change a state is handed the function that runs them (`acts`).
+use std/mem
+use std/math
+use src/fixed
+use src/info
+use src/sim
+use src/p_maputl
+
+// On the hardest skill demons move twice as fast and three kinds of shot fly faster.
+fn:pub state_tics w(sim.World):ref state(int) -> int
+	look info.state state
+	if w.skill == sim.SK_NIGHTMARE and state >= info.S_SARG_RUN1 and state <= info.S_SARG_PAIN2
+		ret look.tics.shift_right 1
+	ret look.tics
+
+fn:pub shot_speed w(sim.World):ref kind(int) -> int
+	if w.skill == sim.SK_NIGHTMARE and (kind == info.MT_BRUISERSHOT or kind == info.MT_HEADSHOT or kind == info.MT_TROOPSHOT)
+		ret 20 * fixed.FRACUNIT
+	ret (info.kind kind).speed
+
+fn:pub spawn w(sim.World):mut x(int) y(int) z(int) kind(int) -> mem.Id<sim.Mobj>
+	made info.kind kind
+	look info.state made.spawnstate
+	mo sim.Mobj x: x y: y kind: kind radius: made.radius height: made.height flags: made.flags health: made.spawnhealth
+	if w.skill != sim.SK_NIGHTMARE
+		mo.reactiontime = made.reactiontime
+	mo.lastlook = (sim.random w:mut) % 4
+	mo.state = made.spawnstate
+	mo.tics = state_tics w made.spawnstate
+	mo.sprite = look.sprite
+	mo.frame = look.frame
+	id w.mobjs:mut add mo
+	p_maputl.set_position w:mut id
+	placed sim.get w id
+	placed.floorz = sim.floor_of w placed.sector
+	placed.ceilingz = sim.ceiling_of w placed.sector
+	if z == sim.ONFLOORZ
+		placed.z = placed.floorz
+	elif z == sim.ONCEILINGZ
+		placed.z = placed.ceilingz - made.height
+	else
+		placed.z = z
+	sim.save w:mut id placed
+	w.thinkers add (sim.Thinker mobj: id)
+	ret id
+
+fn:pub remove w(sim.World):mut id(mem.Id<sim.Mobj>)
+	p_maputl.unset_position w:mut id
+	mo sim.get w id
+	if (info.kind mo.kind).seestate != 0
+		w.remains add (sim.Remain id mo)
+	_ w.mobjs:mut remove id
+
+// Puts the object into a state and those that take no time after it; false when it is gone.
+fn:pub set_state w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) state(int) -> bool
+	wanted state
+	for _ in 1..64
+		if wanted == info.S_NULL
+			remove w:mut id
+			ret false
+		if !(sim.alive w id)
+			ret false
+		look info.state wanted
+		tics state_tics w wanted
+		if :slot w.mobjs:mut.get_mut id
+			slot.state = wanted
+			slot.tics = tics
+			slot.sprite = look.sprite
+			slot.frame = look.frame
+		if look.action != 0
+			acts w:mut id look.action -1
+		if !(sim.alive w id)
+			ret false
+		if (sim.body w id).tics != 0
+			ret true
+		wanted = look.nextstate
+	ret true
+
+fn gun w(sim.World):ref place(int) -> sim.Psp
+	if :found w.player.psp.(place)
+		ret found clone
+	ret sim.Psp
+
+fn keep_gun w(sim.World):mut place(int) psp(sim.Psp)
+	if :slot w.player.psp:mut.get_mut place
+		slot = psp
+
+// The same for a picture of the weapon: `place` 0 is the gun, 1 its flash.
+fn:pub set_psprite w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) place(int) state(int)
+	wanted state
+	for _ in 1..64
+		psp gun w place
+		if wanted == info.S_NULL
+			psp.state = 0
+			keep_gun w:mut place psp
+			ret
+		look info.state wanted
+		psp.state = wanted
+		psp.tics = look.tics
+		if look.misc1 != 0
+			psp.sx = look.misc1 * 65536
+			psp.sy = look.misc2 * 65536
+		keep_gun w:mut place psp
+		if look.action != 0
+			hands w.player.mo
+			acts w:mut hands look.action place
+		after gun w place
+		if after.state == 0 or after.tics != 0
+			ret
+		wanted = (info.state after.state).nextstate
+
+// Shortens the life of a fresh object by up to three tics, so that alike ones differ.
+fn:pub jitter w(sim.World):mut id(mem.Id<sim.Mobj>)
+	cut math.bit_and (sim.random w:mut) 3
+	mo sim.get w id
+	mo.tics = (mo.tics - cut) max 1
+	sim.save w:mut id mo
+
+fn:pub spawn_puff w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) x(int) y(int) z(int)
+	high z + (sim.spread w:mut) * 1024
+	id spawn w:mut x y high info.MT_PUFF
+	mo sim.get w id
+	mo.momz = fixed.FRACUNIT
+	sim.save w:mut id mo
+	jitter w:mut id
+	// A punch leaves no sparks.
+	if w.attackrange == sim.MELEERANGE
+		_ set_state w:mut acts id info.S_PUFF3
+
+fn:pub spawn_blood w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) x(int) y(int) z(int) damage(int)
+	high z + (sim.spread w:mut) * 1024
+	id spawn w:mut x y high info.MT_BLOOD
+	mo sim.get w id
+	mo.momz = 2 * fixed.FRACUNIT
+	sim.save w:mut id mo
+	jitter w:mut id
+	if damage <= 12 and damage >= 9
+		_ set_state w:mut acts id info.S_BLOOD2
+	elif damage < 9
+		_ set_state w:mut acts id info.S_BLOOD3

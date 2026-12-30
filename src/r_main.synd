@@ -1,0 +1,48 @@
+// One picture of the world from one point. Ported from r_main.c,
+// Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use src/level
+use src/video
+use src/wad
+use src/r_data
+use src/r_state
+use src/r_view
+use src/r_plane
+use src/r_things
+use src/r_bsp
+
+// A frame with a window of `blocks`: 11 is the whole screen, 10 leaves the status bar.
+fn:pub renderer blocks(int) -> r_state.Frame
+	frame r_state.new_frame
+	r_view.set_size frame.view:mut blocks
+	ret frame
+
+fn sort_things frame(r_state.Frame):mut sectors(int)
+	frame.seen.clear
+	for _ in 1..sectors
+		frame.seen add false
+	// The lists of the sectors are kept from frame to frame and only emptied.
+	if frame.sectorthings.len != sectors
+		frame.sectorthings.clear
+		for _ in 1..sectors
+			frame.sectorthings add []
+	else
+		for i in 0..(sectors - 1)
+			if :numbers frame.sectorthings:mut.get_mut i
+				numbers.clear
+	for i in 0..(frame.things.len - 1)
+		sector -1
+		if :thing frame.things.(i)
+			sector = thing.sector
+		if :numbers frame.sectorthings:mut.get_mut sector
+			numbers.add i
+
+// Draws the world. The caller has set the point of view and put the things into `frame.things`.
+fn:pub draw frame(r_state.Frame):mut screen(video.Screen):mut map(level.Level):mut art(r_data.Art):ref wad_file(wad.Wad):ref defs(list<r_things.SpriteDef>):ref
+	r_bsp.clear frame:mut
+	r_plane.clear frame:mut
+	frame.sprites.clear
+	sort_things frame:mut map.sectors.len
+	root map.nodes.len - 1 if !map.nodes.is_empty else level.NF_SUBSECTOR
+	r_bsp.walk frame:mut screen:mut map:mut art wad_file defs root 0
+	r_plane.draw frame:mut screen:mut art wad_file
+	r_things.draw_masked frame:mut screen:mut map art wad_file

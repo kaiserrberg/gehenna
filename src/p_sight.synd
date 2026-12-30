@@ -1,0 +1,116 @@
+// Whether one object sees another over the walls between them.
+// Ported from p_sight.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/mem
+use std/math
+use src/fixed
+use src/level
+use src/sim
+use src/p_maputl
+
+// The sight from the eyes of one to the body of the other, narrowing as it goes.
+struct Sight
+	eye(int)
+	top(int)
+	bottom(int)
+	line(p_maputl.Divline)
+	end_x(int)
+	end_y(int)
+
+// 0 the front of a line, 1 its back, 2 on it. The odd comparison of `x` with `y` is the original's.
+fn side_of x(int) y(int) line(p_maputl.Divline) -> int
+	if line.dx == 0
+		if x == line.x
+			ret 2
+		if x <= line.x
+			ret 1 if line.dy > 0 else 0
+		ret 1 if line.dy < 0 else 0
+	if line.dy == 0
+		if x == line.y
+			ret 2
+		if y <= line.y
+			ret 1 if line.dx < 0 else 0
+		ret 1 if line.dx > 0 else 0
+	left (line.dy.shift_right 16) * ((x - line.x).shift_right 16)
+	right ((y - line.y).shift_right 16) * (line.dx.shift_right 16)
+	if right < left
+		ret 0
+	ret 2 if left == right else 1
+
+fn cross_subsector w(sim.World):mut sight(Sight):mut number(int) -> bool
+	sub w.map.subsectors.(number) or ret true
+	count sub.numlines
+	first sub.firstline
+	for i in first..(first + count - 1)
+		seg w.map.segs.(i) or next
+		linedef seg.linedef
+		front seg.frontsector
+		back seg.backsector
+		seen w.linemarks.(linedef) or w.validcount
+		if seen == w.validcount
+			next
+		sim.put w.linemarks:mut linedef w.validcount
+		line w.map.lines.(linedef) or next
+		if (side_of line.x1 line.y1 sight.line) == (side_of line.x2 line.y2 sight.line)
+			next
+		wall p_maputl.Divline line.x1 line.y1 (line.x2 - line.x1) (line.y2 - line.y1)
+		if (side_of sight.line.x sight.line.y wall) == (side_of sight.end_x sight.end_y wall)
+			next
+		if (math.bit_and line.flags level.ML_TWOSIDED) == 0 or back < 0
+			ret false
+		front_floor sim.floor_of w front
+		front_ceiling sim.ceiling_of w front
+		back_floor sim.floor_of w back
+		back_ceiling sim.ceiling_of w back
+		if front_floor == back_floor and front_ceiling == back_ceiling
+			next
+		top front_ceiling min back_ceiling
+		bottom front_floor max back_floor
+		if bottom >= top
+			ret false
+		frac p_maputl.intercept_vector sight.line wall
+		if front_floor != back_floor
+			slope fixed.div (bottom - sight.eye) frac
+			sight.bottom = sight.bottom max slope
+		if front_ceiling != back_ceiling
+			slope fixed.div (top - sight.eye) frac
+			sight.top = sight.top min slope
+		if sight.top <= sight.bottom
+			ret false
+	ret true
+
+fn cross_node w(sim.World):mut sight(Sight):mut number(int) depth(int) -> bool
+	if (math.bit_and number level.NF_SUBSECTOR) != 0
+		ret cross_subsector w:mut sight:mut (math.bit_and number (level.NF_SUBSECTOR - 1))
+	if depth > 128
+		ret false
+	node w.map.nodes.(number) or ret false
+	divide p_maputl.Divline node.x node.y node.dx node.dy
+	child0 node.child0
+	child1 node.child1
+	side side_of sight.line.x sight.line.y divide
+	if side == 2
+		side = 0
+	near child0 if side == 0 else child1
+	far child1 if side == 0 else child0
+	if !(cross_node w:mut sight:mut near (depth + 1))
+		ret false
+	if side == (side_of sight.end_x sight.end_y divide)
+		ret true
+	ret cross_node w:mut sight:mut far (depth + 1)
+
+fn:pub check_sight w(sim.World):mut looker(mem.Id<sim.Mobj>) target(mem.Id<sim.Mobj>) -> bool
+	one sim.body w looker
+	two sim.body w target
+	if one.sector < 0 or two.sector < 0
+		ret false
+	// The table of the map says which sectors can never see each other.
+	number one.sector * w.map.sectors.len + two.sector
+	reject w.map.reject.get (number / 8) or 0
+	if (math.bit_and reject.to_int (math.shift_left 1 (number % 8))) != 0
+		ret false
+	w.validcount += 1
+	eye one.z + one.height - (one.height.shift_right 2)
+	sight Sight eye (two.z + two.height - eye) (two.z - eye) (p_maputl.Divline one.x one.y (two.x - one.x) (two.y - one.y)) two.x two.y
+	if w.map.nodes.is_empty
+		ret cross_subsector w:mut sight:mut 0
+	ret cross_node w:mut sight:mut (w.map.nodes.len - 1) 0

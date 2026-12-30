@@ -1,0 +1,54 @@
+// The world in numbers, to compare a run of the port with a run of the original code.
+// A tool of the port, not a part of the original engine.
+use std/math
+use src/sim
+use src/p_map
+use src/p_tick
+
+// One line for one tic: the player, the random counter and a sum over all objects.
+// A fingerprint of the first `count` bytes of a frame (FNV-1a), to compare pictures.
+fn:pub frame_hash pixels(buf<u8>):ref count(int) -> int
+	sum 2166136261
+	for i in 0..(count - 1)
+		sum = math.bit_and ((math.bit_xor sum ((pixels.get i or 0).to_int)) * 16777619) 0xFFFFFFFF
+	ret sum
+
+fn:pub state_line w(sim.World):ref tic(int) -> str
+	count 0
+	total 0
+	for thinker in w.thinkers
+		if thinker.ismover or !(sim.alive w thinker.mobj)
+			next
+		mo sim.get w thinker.mobj
+		total = math.bit_and (total + mo.x + 3 * mo.y + 7 * mo.z + 11 * mo.health + 13 * mo.state) 4294967295
+		count += 1
+	hands w.player.mo
+	me sim.get w hands
+	ret "T {tic} {me.x} {me.y} {me.z} {me.angle} {me.momx} {me.momy} {w.player.health} {w.player.armorpoints} {w.rnd} {count} {total}"
+
+// Every object, in the order they think.
+fn:pub print_objects w(sim.World):ref tic(int)
+	n 0
+	for thinker in w.thinkers
+		if thinker.ismover or !(sim.alive w thinker.mobj)
+			next
+		mo sim.get w thinker.mobj
+		print "M {tic} {n} {mo.kind} {mo.x} {mo.y} {mo.z} {mo.angle} {mo.momx} {mo.momy} {mo.momz} {mo.health} {mo.state} {mo.tics} {mo.flags} {mo.movedir} {mo.movecount} {mo.reactiontime} {mo.threshold}"
+		n += 1
+
+// For long random runs: the player cannot die, has everything and is moved about the map.
+fn:pub pamper w(sim.World):mut tic(int)
+	if w.player.state != sim.PST_LIVE
+		ret
+	hands w.player.mo
+	mo sim.get w hands
+	mo.health = 1000000
+	sim.save w:mut hands mo
+	w.player.health = 1000000
+	w.player.weaponowned = [1] repeat 9
+	w.player.cards = [1] repeat 6
+	w.player.ammo = w.player.maxammo clone
+	if tic % 210 != 0 or w.map.spots.is_empty
+		ret
+	if :spot w.map.spots.((tic / 210 * 7) % w.map.spots.len)
+		_ p_map.teleport_move w:mut p_tick.act hands spot.x spot.y

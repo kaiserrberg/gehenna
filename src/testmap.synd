@@ -1,0 +1,392 @@
+// A tiny WAD made in code: two rooms, a step, a grate, an open sky and one ball. Everything in it is drawn
+// here, so the port can be tried and tested without any data files. Not a part of the original engine.
+use std/math
+use src/fixed
+use src/level
+use src/video
+use src/r_data
+use src/r_state
+use src/r_view
+use src/r_main
+use src/r_things
+use src/wad
+use src/testart
+
+SKY_NAME:const "F_SKY1"
+
+fn low_byte value(int) -> u8
+	ret (math.bit_and value 255).to_u8:safe or 0
+
+fn put_i16 to(buf<u8>):mut value(int)
+	to.add (low_byte value)
+	to.add (low_byte (value.shift_right 8))
+
+fn put_name to(buf<u8>):mut word(str)
+	letters word.to_buf
+	letters.resize 8 0
+	to.add letters
+
+fn words values(list<int>):ref -> buf<u8>
+	out(buf<u8>) buf<u8>
+	for value in values
+		put_i16 out:mut value
+	ret out
+
+// Sixteen ramps of sixteen shades, the darkest first.
+fn palette -> buf<u8>
+	ramps [200, 200, 200, 190, 80, 60, 150, 105, 70, 215, 185, 135, 100, 150, 80, 70, 165, 165, 90, 120, 210, 165, 100, 200, 240, 150, 50, 240, 215, 80, 230, 60, 60, 60, 210, 120, 255, 255, 255, 140, 190, 255, 120, 120, 140, 90, 70, 60]
+	out(buf<u8>) buf<u8>
+	for color in 0..255
+		ramp color / 16
+		shade color % 16
+		for part in 0..2
+			full ramps.(ramp * 3 + part) or 0
+			out.add (low_byte (full * (shade + 1) / 16))
+	ret out
+
+// 32 rows from full light to nearly dark, then the inverted row and a black one.
+fn colormaps -> buf<u8>
+	out(buf<u8>) buf<u8>
+	for row in 0..33
+		for color in 0..255
+			ramp color / 16
+			shade color % 16
+			if row < 32
+				shade = (shade - row * 15 / 31) max 0
+			elif row == 32
+				ramp = 0
+				shade = 15 - shade
+			else
+				ramp = 0
+				shade = 0
+			out.add (low_byte (ramp * 16 + shade))
+	ret out
+
+// A patch from a picture of width × height colours, -1 for a hole.
+fn patch pixels(list<int>):ref width(int) height(int) left(int) top(int) -> buf<u8>
+	body(buf<u8>) buf<u8>
+	offsets(list<int>) []
+	for x in 0..(width - 1)
+		offsets add (8 + width * 4 + body.len)
+		y 0
+		while y < height
+			if (pixels.(y * width + x) or -1) < 0
+				y += 1
+				next
+			first y
+			while y < height and (pixels.(y * width + x) or -1) >= 0
+				y += 1
+			body.add (low_byte first)
+			body.add (low_byte (y - first))
+			body.add 0
+			for row in first..(y - 1)
+				body.add (low_byte (pixels.(row * width + x) or 0))
+			body.add 0
+		body.add 255
+	out(buf<u8>) buf<u8>
+	for value in [width, height, left, top]
+		put_i16 out:mut value
+	for offset in offsets
+		wad.put_i32 out:mut offset
+	out.add body
+	ret out
+
+fn brick -> list<int>
+	pixels(list<int>) []
+	for y in 0..127
+		for x in 0..63
+			shift 16 if (y / 16) % 2 == 1 else 0
+			isMortar y % 16 >= 14 or (x + shift) % 32 >= 30
+			pixels add (7 if isMortar else 16 + 9 + (x * 7 + y * 3) % 5)
+	ret pixels
+
+fn panel -> list<int>
+	pixels(list<int>) []
+	for y in 0..127
+		for x in 0..63
+			isEdge x % 32 < 2 or y % 32 < 2
+			pixels add (4 if isEdge else 80 + 8 + (x / 4 + y / 8) % 4)
+	ret pixels
+
+fn grate -> list<int>
+	pixels(list<int>) []
+	for y in 0..63
+		for x in 0..63
+			isBar x % 16 < 3 or y % 24 < 3
+			pixels add (8 + (x + y) % 4 if isBar else -1)
+	ret pixels
+
+fn sky -> list<int>
+	pixels(list<int>) []
+	for y in 0..127
+		for x in 0..255
+			isCloud (x * x / 37 + y * 5) % 97 < 9
+			pixels add (204 if isCloud else 96 + 4 + y / 12)
+	ret pixels
+
+// A lit ball with its feet at the bottom middle.
+fn ball -> list<int>
+	pixels(list<int>) []
+	for y in 0..31
+		for x in 0..31
+			dx x - 16
+			dy y - 16
+			away dx * dx + dy * dy
+			light (15 - ((x - 11) * (x - 11) + (y - 11) * (y - 11)) / 24) max 2
+			pixels add (128 + light if away < 240 else -1)
+	ret pixels
+
+fn flat first(int) second(int) -> buf<u8>
+	out(buf<u8>) buf<u8>
+	for y in 0..63
+		for x in 0..63
+			isOdd (x / 16 + y / 16) % 2 == 1
+			isJoint x % 16 == 0 or y % 16 == 0
+			color first if isOdd else second
+			out.add (low_byte (color - 4 if isJoint else color))
+	ret out
+
+// PNAMES and TEXTURE1: every texture is one patch of the same number.
+fn pnames names(list<str>):ref -> buf<u8>
+	out(buf<u8>) buf<u8>
+	wad.put_i32 out:mut names.len
+	for word in names
+		put_name out:mut word
+	ret out
+
+fn textures names(list<str>):ref sizes(list<int>):ref patches(list<int>):ref -> buf<u8>
+	out(buf<u8>) buf<u8>
+	wad.put_i32 out:mut names.len
+	for i in 0..(names.len - 1)
+		wad.put_i32 out:mut (4 + names.len * 4 + i * 32)
+	for i, word in names
+		put_name out:mut word
+		wad.put_i32 out:mut 0
+		put_i16 out:mut (sizes.(i * 2) or 0)
+		put_i16 out:mut (sizes.(i * 2 + 1) or 0)
+		wad.put_i32 out:mut 0
+		put_i16 out:mut 1
+		for value in [0, 0, patches.(i) or 0, 1, 0]
+			put_i16 out:mut value
+	ret out
+
+fn side top(str) bottom(str) middle(str) of_sector(int) -> buf<u8>
+	out(buf<u8>) buf<u8>
+	put_i16 out:mut 0
+	put_i16 out:mut 0
+	put_name out:mut top
+	put_name out:mut bottom
+	put_name out:mut middle
+	put_i16 out:mut of_sector
+	ret out
+
+fn sector floor(int) ceiling(int) ceiling_flat(str) light(int) -> buf<u8>
+	out(buf<u8>) buf<u8>
+	put_i16 out:mut floor
+	put_i16 out:mut ceiling
+	put_name out:mut "FLOOR"
+	put_name out:mut ceiling_flat
+	for value in [light, 0, 0]
+		put_i16 out:mut value
+	ret out
+
+// The map: room A is the square 0..256, room B goes east from the opening in its right wall.
+fn map_lumps -> list<buf<u8>>
+	// x, y, angle, type, options: the start, a canister, rounds, a lamp walker and a guard.
+	things words [64, 128, 0, 1, 7, 200, 40, 0, 2035, 7, 150, 190, 0, 2007, 7, 440, 100, 180, 3001, 7, 420, 160, 180, 3004, 7]
+	// v1, v2, flags, special, tag, front side, back side
+	lines words [0, 1, 1, 0, 0, 0, -1, 1, 2, 1, 0, 0, 1, -1, 2, 3, 1, 0, 0, 2, -1, 3, 4, 4, 0, 0, 3, 4, 4, 5, 1, 0, 0, 5, -1, 5, 0, 1, 0, 0, 6, -1, 3, 6, 1, 0, 0, 7, -1, 6, 7, 1, 0, 0, 8, -1, 7, 4, 1, 0, 0, 9, -1]
+	sides(buf<u8>) buf<u8>
+	sides.add (side "-" "-" "BRICK" 0)
+	sides.add (side "-" "-" "BRICK" 0)
+	sides.add (side "-" "-" "BRICK" 0)
+	sides.add (side "PANEL" "PANEL" "GRATE" 0)
+	sides.add (side "-" "-" "-" 1)
+	sides.add (side "-" "-" "BRICK" 0)
+	sides.add (side "-" "-" "BRICK" 0)
+	for _ in 1..3
+		sides.add (side "-" "-" "PANEL" 1)
+	corners words [0, 0, 0, 256, 256, 256, 256, 192, 256, 64, 256, 0, 512, 192, 512, 64]
+	// v1, v2, angle, line, side, offset: first the six of room A, then the four of room B.
+	segs words [0, 1, 16384, 0, 0, 0, 1, 2, 0, 1, 0, 0, 2, 3, -16384, 2, 0, 0, 3, 4, -16384, 3, 0, 0, 4, 5, -16384, 4, 0, 0, 5, 0, -32768, 5, 0, 0, 3, 6, 0, 6, 0, 0, 6, 7, -16384, 7, 0, 0, 7, 4, -32768, 8, 0, 0, 4, 3, 16384, 3, 1, 0]
+	subsectors words [6, 0, 4, 6]
+	// The line x = 256 going north: room B is in front of it, room A behind.
+	nodes words [256, 0, 0, 256, 192, 64, 256, 512, 256, 0, 0, 256, -32767, -32768]
+	sectors(buf<u8>) buf<u8>
+	sectors.add (sector 0 128 "CEIL" 208)
+	sectors.add (sector 24 112 SKY_NAME 255)
+	reject(buf<u8>) buf<u8>
+	reject.add 0
+	// One list of all lines serves every block.
+	blocks(list<int>) [-8, -8, 5, 3]
+	for _ in 1..15
+		blocks add 19
+	for line in 0..8
+		blocks add line
+	blocks add -1
+	ret [things, lines, sides, corners, segs, subsectors, nodes, sectors, reject, (words blocks)]
+
+// The letter of a frame: 0 is A.
+fn letter_of frame(int) -> str
+	ret ("ABCDEFGHIJKLMNOPQRSTU").slice frame 1 or ""
+
+fn:pub build -> buf<u8>
+	names(list<str>) []
+	contents(list<buf<u8>>) []
+	patch_names ["P_BRICK", "P_PANEL", "P_GRATE", "P_SKY"]
+	// Texture 0 means "no texture" to the engine, so the first one is never named by the map.
+	texture_names ["NOTHING", "BRICK", "PANEL", "GRATE", "SKY"]
+	sizes [64, 128, 64, 128, 64, 128, 64, 64, 256, 128]
+	patch_of [0, 0, 1, 2, 3]
+	names add "PLAYPAL"
+	contents add (palette)
+	names add "COLORMAP"
+	contents add (colormaps)
+	names add "PNAMES"
+	contents add (pnames patch_names)
+	names add "TEXTURE1"
+	contents add (textures texture_names sizes patch_of)
+	names add "P_BRICK"
+	contents add (patch (brick) 64 128 0 0)
+	names add "P_PANEL"
+	contents add (patch (panel) 64 128 0 0)
+	names add "P_GRATE"
+	contents add (patch (grate) 64 64 0 0)
+	names add "P_SKY"
+	contents add (patch (sky) 256 128 0 0)
+	names add "F_START"
+	contents add (buf<u8>)
+	names add "FLOOR"
+	contents add (flat 37 58)
+	names add "CEIL"
+	contents add (flat 24 26)
+	names add SKY_NAME
+	contents add (flat 100 100)
+	names add "F_END"
+	contents add (buf<u8>)
+	names add "S_START"
+	contents add (buf<u8>)
+	names add "BALLA0"
+	contents add (patch (ball) 32 32 16 32)
+	for letter in 0..20
+		names add "TROO{letter_of letter}0"
+		contents add (patch (testart.creature false letter) 40 56 20 56)
+	for letter in 0..20
+		names add "POSS{letter_of letter}0"
+		contents add (patch (testart.creature true letter) 40 56 20 56)
+	for frame in 0..4
+		names add "BAL1{letter_of frame}0"
+		contents add (patch (testart.orb frame) 16 16 8 8)
+		names add "BEXP{letter_of frame}0"
+		contents add (patch (testart.blast frame) 48 48 24 46)
+	for frame in 0..1
+		names add "BAR1{letter_of frame}0"
+		contents add (patch (testart.canister frame) 24 32 12 32)
+	names add "CLIPA0"
+	contents add (patch (testart.rounds) 16 10 8 10)
+	for frame in 0..3
+		names add "PUFF{letter_of frame}0"
+		contents add (patch (testart.speck (14 * 16 + 14) frame) 12 12 6 6)
+		names add "PUNG{letter_of frame}0"
+		contents add (patch (testart.glove frame) 64 56 -127 -112)
+	for frame in 0..2
+		names add "BLUD{letter_of frame}0"
+		contents add (patch (testart.speck (8 * 16 + 14) frame) 12 12 6 6)
+		names add "PISG{letter_of frame}0"
+		contents add (patch (testart.driver frame) 64 56 -127 -112)
+	names add "PISFA0"
+	contents add (patch (testart.flare) 32 24 -143 -98)
+	names add "S_END"
+	contents add (buf<u8>)
+	names add "DSPISTOL"
+	contents add (testart.burst 2600 0 0)
+	names add "DSCLAW"
+	contents add (testart.burst 1800 25 40)
+	names add "DSFIRSHT"
+	contents add (testart.burst 5000 0 0)
+	names add "DSFIRXPL"
+	contents add (testart.burst 7000 8 (-6))
+	names add "DSBAREXP"
+	contents add (testart.burst 9000 6 (-4))
+	names add "DSITEMUP"
+	contents add (testart.burst 1400 70 60)
+	names add "DSWPNUP"
+	contents add (testart.burst 2200 30 50)
+	names add "DSDOROPN"
+	contents add (testart.burst 6000 12 14)
+	names add "DSDORCLS"
+	contents add (testart.burst 6000 24 (-14))
+	names add "DSPSTART"
+	contents add (testart.burst 3000 20 0)
+	names add "DSPSTOP"
+	contents add (testart.burst 2000 10 0)
+	names add "DSSTNMOV"
+	contents add (testart.burst 1200 6 2)
+	names add "DSPOSIT1"
+	contents add (testart.burst 4000 34 (-20))
+	names add "DSBGSIT1"
+	contents add (testart.burst 5000 18 26)
+	names add "DSPODTH1"
+	contents add (testart.burst 5000 30 (-24))
+	names add "DSBGDTH1"
+	contents add (testart.burst 6000 22 (-18))
+	names add "DSPOPAIN"
+	contents add (testart.burst 1500 45 (-10))
+	names add "DSDMPAIN"
+	contents add (testart.burst 1500 38 (-12))
+	names add "DSPLPAIN"
+	contents add (testart.burst 2000 28 (-10))
+	names add "DSPLDETH"
+	contents add (testart.burst 8000 26 (-20))
+	names add "DSOOF"
+	contents add (testart.burst 1500 9 (-4))
+	names add "DSNOWAY"
+	contents add (testart.burst 1500 9 (-4))
+	names add "DSSWTCHN"
+	contents add (testart.burst 900 50 0)
+	names add "DSSWTCHX"
+	contents add (testart.burst 900 40 0)
+	names add "DSPOSACT"
+	contents add (testart.burst 2500 14 6)
+	names add "DSBGACT"
+	contents add (testart.burst 2500 11 8)
+	names add "MAP01"
+	contents add (buf<u8>)
+	for word in ["THINGS", "LINEDEFS", "SIDEDEFS", "VERTEXES", "SEGS", "SSECTORS", "NODES", "SECTORS", "REJECT", "BLOCKMAP"]
+		names add (word clone)
+	contents add (map_lumps)
+	ret wad.pack names contents
+
+// The view from the start of the player, with a ball in each room.
+fn:safe picture -> video.Screen
+	game wad.parse:pass build
+	art r_data.load:pass game
+	map level.load:pass game art "MAP01"
+	defs r_things.load:pass game ["BALL"]
+	frame r_main.renderer 11
+	frame.view.skytexture = r_data.texture_number art "SKY"
+	one fixed.FRACUNIT
+	frame.things add (r_state.Thing (384 * one) (128 * one) (24 * one) 0 0 0 0 1)
+	frame.things add (r_state.Thing (200 * one) (208 * one) 0 0 0 0 0 0)
+	r_view.setup frame.view:mut (64 * one) (128 * one) (41 * one) 0 0 0
+	screen video.blank
+	r_main.draw frame:mut screen:mut map:mut art game defs
+	ret screen
+
+// The ramp of sixteen colours a pixel belongs to: light changes the shade, never the ramp.
+fn ramp_at screen(video.Screen):ref x(int) y(int) -> int
+	found screen.pixels.get (y * 320 + x) or 0
+	ret found.to_int / 16
+
+test "the test map is drawn: ceiling, floor, walls, sky and things"
+	screen picture:safe or video.blank
+	// Brick wall on the left, red ceiling, sandy floor.
+	assert (ramp_at screen 5 60) == 1
+	assert (ramp_at screen 160 10) == 1
+	assert (ramp_at screen 160 190) == 2 or (ramp_at screen 160 190) == 3
+	// The step below the opening, the sky above the far room.
+	assert (ramp_at screen 150 125) == 5
+	assert (ramp_at screen 133 52) == 6
+	// A ball near the eye and one behind the grate.
+	assert (ramp_at screen 66 128) == 8
+	assert (ramp_at screen 160 101) == 8

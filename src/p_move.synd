@@ -1,0 +1,353 @@
+// One tic of an object: its momentum, gravity and states; and objects that fly.
+// Ported from p_mobj.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/mem
+use std/math
+use src/fixed
+use src/info
+use src/sim
+use src/p_maputl
+use src/p_mobj
+use src/p_map
+use src/p_switch
+
+FRICTION:const 59392
+STOPSPEED:const 4096
+
+fn:pub explode w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	mo sim.get w id
+	mo.momx = 0
+	mo.momy = 0
+	mo.momz = 0
+	sim.save w:mut id mo
+	_ p_mobj.set_state w:mut acts id (info.kind mo.kind).deathstate
+	if !(sim.alive w id)
+		ret
+	p_mobj.jitter w:mut id
+	mo = sim.get w id
+	mo.flags = sim.clear_bit mo.flags info.MF_MISSILE
+	sim.save w:mut id mo
+	death (info.kind mo.kind).deathsound
+	if death != 0
+		sim.sound w:mut death id
+
+// A move of a slide; a line it walks over acts before the next one.
+fn step_to w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) x(int) y(int) -> bool
+	isMoved (p_map.try_move w:mut acts id x y).ok
+	p_switch.act_on_crossed w:mut acts
+	ret isMoved
+
+// When nothing better works, one axis at a time.
+fn stair_step w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	mo sim.get w id
+	if !(step_to w:mut acts id mo.x (mo.y + mo.momy))
+		again sim.get w id
+		_ step_to w:mut acts id (again.x + again.momx) again.y
+
+// The player ran into a wall: up to it, then along it.
+fn slide_move w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	for _ in 1..2
+		mo sim.get w id
+		lead_x mo.x + mo.radius if mo.momx > 0 else mo.x - mo.radius
+		trail_x mo.x - mo.radius if mo.momx > 0 else mo.x + mo.radius
+		lead_y mo.y + mo.radius if mo.momy > 0 else mo.y - mo.radius
+		trail_y mo.y - mo.radius if mo.momy > 0 else mo.y + mo.radius
+		best fixed.FRACUNIT + 1
+		wall -1
+		p_map.wall_ahead w:mut id lead_x lead_y best:mut wall:mut
+		p_map.wall_ahead w:mut id trail_x lead_y best:mut wall:mut
+		p_map.wall_ahead w:mut id lead_x trail_y best:mut wall:mut
+		if best == fixed.FRACUNIT + 1
+			break
+		best -= 0x800
+		if best > 0
+			to_x mo.x + (fixed.mul mo.momx best)
+			to_y mo.y + (fixed.mul mo.momy best)
+			if !(step_to w:mut acts id to_x to_y)
+				break
+		rest (fixed.FRACUNIT - (best + 0x800)) min fixed.FRACUNIT
+		if rest <= 0
+			ret
+		mo = sim.get w id
+		move_x, move_y p_map.along w id wall (fixed.mul mo.momx rest) (fixed.mul mo.momy rest)
+		mo.momx = move_x
+		mo.momy = move_y
+		sim.save w:mut id mo
+		if step_to w:mut acts id (mo.x + move_x) (mo.y + move_y)
+			ret
+	stair_step w:mut acts id
+
+// The move of a tic was refused: a player slides, a shot bursts, the rest stop.
+fn blocked_move w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) ceilingline(int)
+	mo sim.get w id
+	if mo.isplayer
+		slide_move w:mut acts id
+	elif sim.any_bit mo.flags info.MF_MISSILE
+		// A shot into the sky just vanishes.
+		if ceilingline >= 0
+			line sim.line w ceilingline
+			if line.backsector >= 0
+				if :sector w.map.sectors.(line.backsector)
+					if sector.ceilingpic == w.skyflat
+						p_mobj.remove w:mut id
+						ret
+		explode w:mut acts id
+	else
+		mo.momx = 0
+		mo.momy = 0
+		sim.save w:mut id mo
+
+fn xy_movement w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	mo sim.get w id
+	if mo.momx == 0 and mo.momy == 0
+		// A charging skull that stopped goes back to drifting.
+		if sim.any_bit mo.flags info.MF_SKULLFLY
+			mo.flags = sim.clear_bit mo.flags info.MF_SKULLFLY
+			mo.momz = 0
+			sim.save w:mut id mo
+			_ p_mobj.set_state w:mut acts id (info.kind mo.kind).spawnstate
+		ret
+	mo.momx = (mo.momx max -sim.MAXMOVE) min sim.MAXMOVE
+	mo.momy = (mo.momy max -sim.MAXMOVE) min sim.MAXMOVE
+	sim.save w:mut id mo
+	left_x mo.momx
+	left_y mo.momy
+	for _ in 1..8
+		now sim.body w id
+		to_x now.x
+		to_y now.y
+		if left_x > sim.MAXMOVE / 2 or left_y > sim.MAXMOVE / 2
+			to_x += left_x / 2
+			to_y += left_y / 2
+			left_x = left_x.shift_right 1
+			left_y = left_y.shift_right 1
+		else
+			to_x += left_x
+			to_y += left_y
+			left_x = 0
+			left_y = 0
+		// Coordinates run over at the far edge of the largest maps, as in the original.
+		to_x = fixed.wrap to_x
+		to_y = fixed.wrap to_y
+		clip p_map.try_move w:mut acts id to_x to_y
+		if !clip.ok
+			blocked_move w:mut acts id clip.ceilingline
+		p_switch.act_on_crossed w:mut acts
+		if !(sim.alive w id)
+			ret
+		if left_x == 0 and left_y == 0
+			break
+	mo = sim.get w id
+	// Shots and charges never slow down, nor does anything in the air.
+	if (sim.any_bit mo.flags (info.MF_MISSILE + info.MF_SKULLFLY)) or mo.z > mo.floorz
+		ret
+	if sim.any_bit mo.flags info.MF_CORPSE
+		quarter fixed.FRACUNIT / 4
+		if (mo.momx.abs > quarter or mo.momy.abs > quarter) and mo.floorz != (sim.floor_of w mo.sector)
+			ret
+	still !mo.isplayer or (w.player.cmd.forwardmove == 0 and w.player.cmd.sidemove == 0)
+	if mo.momx.abs < STOPSPEED and mo.momy.abs < STOPSPEED and still
+		if mo.isplayer and mo.state >= info.S_PLAY_RUN1 and mo.state < info.S_PLAY_RUN1 + 4
+			_ p_mobj.set_state w:mut acts id info.S_PLAY
+		mo = sim.get w id
+		mo.momx = 0
+		mo.momy = 0
+	else
+		mo.momx = fixed.mul mo.momx FRICTION
+		mo.momy = fixed.mul mo.momy FRICTION
+	sim.save w:mut id mo
+
+// A floating monster drifts to the height of its target.
+fn drift w(sim.World):ref mo(sim.Mobj):mut
+	if !(sim.any_bit mo.flags info.MF_FLOAT) or !(sim.alive w mo.target)
+		ret
+	if sim.any_bit mo.flags (info.MF_SKULLFLY + info.MF_INFLOAT)
+		ret
+	target sim.body w mo.target
+	away p_maputl.approx_distance (mo.x - target.x) (mo.y - target.y)
+	rise target.z + (mo.height.shift_right 1) - mo.z
+	if rise < 0 and away < -(rise * 3)
+		mo.z -= sim.FLOATSPEED
+	elif rise > 0 and away < rise * 3
+		mo.z += sim.FLOATSPEED
+
+fn z_movement w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	mo sim.get w id
+	// Walking up a step, the eyes follow a little later.
+	if mo.isplayer and mo.z < mo.floorz
+		w.player.viewheight -= mo.floorz - mo.z
+		w.player.deltaviewheight = (sim.VIEWHEIGHT - w.player.viewheight).shift_right 3
+	mo.z += mo.momz
+	drift w mo:mut
+	flying sim.any_bit mo.flags info.MF_SKULLFLY
+	bursts (sim.any_bit mo.flags info.MF_MISSILE) and !(sim.any_bit mo.flags info.MF_NOCLIP)
+	if mo.z <= mo.floorz
+		if flying
+			mo.momz = -mo.momz
+		if mo.momz < 0
+			if mo.isplayer and mo.momz < -sim.GRAVITY * 8
+				w.player.deltaviewheight = mo.momz.shift_right 3
+				sim.sound w:mut info.SFX_OOF id
+			mo.momz = 0
+		mo.z = mo.floorz
+		if bursts
+			sim.save w:mut id mo
+			explode w:mut acts id
+			ret
+	elif !(sim.any_bit mo.flags info.MF_NOGRAVITY)
+		if mo.momz == 0
+			mo.momz = -sim.GRAVITY * 2
+		else
+			mo.momz -= sim.GRAVITY
+	if mo.z + mo.height > mo.ceilingz
+		if mo.momz > 0
+			mo.momz = 0
+		mo.z = mo.ceilingz - mo.height
+		if flying
+			mo.momz = -mo.momz
+		if bursts
+			sim.save w:mut id mo
+			explode w:mut acts id
+			ret
+	sim.save w:mut id mo
+
+// On nightmare the dead come back after a while.
+fn respawn w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	mo sim.get w id
+	mo.movecount += 1
+	sim.save w:mut id mo
+	if mo.movecount < 12 * sim.TICRATE or (math.bit_and w.leveltime 31) != 0 or (sim.random w:mut) > 4
+		ret
+	x mo.spawn.x
+	y mo.spawn.y
+	hits(list<int>) []
+	if !(p_map.check_position w:mut acts id x y hits:mut).ok
+		ret
+	old sim.get w id
+	gone p_mobj.spawn w:mut old.x old.y (sim.floor_of w old.sector) info.MT_TFOG
+	sim.sound w:mut info.SFX_TELEPT gone
+	come p_mobj.spawn w:mut x y (sim.floor_of w (sim.sector_at w x y)) info.MT_TFOG
+	sim.sound w:mut info.SFX_TELEPT come
+	made info.kind old.kind
+	high sim.any_bit made.flags info.MF_SPAWNCEILING
+	fresh p_mobj.spawn w:mut x y (sim.ONCEILINGZ if high else sim.ONFLOORZ) old.kind
+	new sim.get w fresh
+	new.spawn = old.spawn
+	new.angle = fixed.turn (fixed.ANG45 * (old.spawn.angle / 45))
+	if sim.any_bit old.spawn.options sim.MTF_AMBUSH
+		new.flags = sim.set_bit new.flags info.MF_AMBUSH
+	new.reactiontime = 18
+	sim.save w:mut fresh new
+	p_mobj.remove w:mut id
+
+// Nothing moves it and nothing counts down: most objects of a map only lie there.
+fn idle w(sim.World):ref id(mem.Id<sim.Mobj>) -> bool
+	if :found w.mobjs.get id
+		isStill found.momx == 0 and found.momy == 0 and found.momz == 0 and found.z == found.floorz
+		isWaiting found.tics == -1 and !(sim.any_bit found.flags info.MF_SKULLFLY)
+		// In a nightmare the dead come back, so they are not idle there.
+		ret isStill and isWaiting and w.skill != sim.SK_NIGHTMARE
+	ret false
+
+fn moving w(sim.World):ref id(mem.Id<sim.Mobj>) -> bool
+	if :found w.mobjs.get id
+		ret found.momx != 0 or found.momy != 0 or (sim.any_bit found.flags info.MF_SKULLFLY)
+	ret false
+
+fn aloft w(sim.World):ref id(mem.Id<sim.Mobj>) -> bool
+	if :found w.mobjs.get id
+		ret found.z != found.floorz or found.momz != 0
+	ret false
+
+// One tic less in its state, and on to the next one when the time is up; all of it in place.
+fn count_down w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	after -1
+	isMonster false
+	if :slot w.mobjs:mut.get_mut id
+		if slot.tics != -1
+			slot.tics -= 1
+			if slot.tics == 0
+				after = (info.state slot.state).nextstate
+		else
+			isMonster = sim.any_bit slot.flags info.MF_COUNTKILL
+	if after >= 0
+		_ p_mobj.set_state w:mut acts id after
+	elif isMonster and w.skill == sim.SK_NIGHTMARE
+		respawn w:mut acts id
+
+fn:pub think_mobj w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	if idle w id
+		ret
+	if moving w id
+		xy_movement w:mut acts id
+		if !(sim.alive w id)
+			ret
+	if aloft w id
+		z_movement w:mut acts id
+		if !(sim.alive w id)
+			ret
+	count_down w:mut acts id
+
+// Gives a fresh shot its first half step, so that it does not start inside its maker.
+fn launch w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	p_mobj.jitter w:mut id
+	mo sim.get w id
+	mo.x += mo.momx.shift_right 1
+	mo.y += mo.momy.shift_right 1
+	mo.z += mo.momz.shift_right 1
+	sim.save w:mut id mo
+	if !(p_map.try_move w:mut acts id mo.x mo.y).ok
+		explode w:mut acts id
+	p_switch.act_on_crossed w:mut acts
+
+// Puts a shot of `kind` in flight at an angle and a climb.
+fn fire w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) source(mem.Id<sim.Mobj>) kind(int) angle(int) climb(int) isBlurred(bool) false -> mem.Id<sim.Mobj>
+	from sim.body w source
+	id p_mobj.spawn w:mut from.x from.y (from.z + 32 * fixed.FRACUNIT) kind
+	made info.kind kind
+	if made.seesound != 0
+		sim.sound w:mut made.seesound id
+	mo sim.get w id
+	mo.target = source
+	// The spread takes its random numbers after the one the new object took.
+	aim angle
+	if isBlurred
+		aim = fixed.turn (angle + (sim.spread w:mut) * 1048576)
+	mo.angle = aim
+	fine aim.shift_right fixed.ANGLETOFINESHIFT
+	speed p_mobj.shot_speed w kind
+	mo.momx = fixed.mul speed (fixed.cosine fine)
+	mo.momy = fixed.mul speed (fixed.sine fine)
+	mo.momz = climb
+	sim.save w:mut id mo
+	launch w:mut acts id
+	ret id
+
+// A monster throws something at `target`.
+fn:pub spawn_missile w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) source(mem.Id<sim.Mobj>) target(mem.Id<sim.Mobj>) kind(int) -> mem.Id<sim.Mobj>
+	from sim.body w source
+	to sim.body w target
+	angle fixed.point_angle (to.x - from.x) (to.y - from.y)
+	// Something hard to see is aimed at badly.
+	isBlurred sim.any_bit to.flags info.MF_SHADOW
+	speed (p_mobj.shot_speed w kind) max 1
+	steps ((p_maputl.approx_distance (to.x - from.x) (to.y - from.y)) / speed) max 1
+	ret fire w:mut acts source kind angle ((to.z - from.z) / steps) isBlurred
+
+// The player fires something: at whoever is roughly ahead, else straight.
+fn:pub spawn_player_missile w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) kind(int)
+	source w.player.mo
+	facing (sim.body w source).angle
+	angle facing
+	range 16 * 64 * fixed.FRACUNIT
+	found p_map.aim w:mut source angle range
+	if !(sim.alive w found.target)
+		angle = fixed.turn (facing + 67108864)
+		found = p_map.aim w:mut source angle range
+	if !(sim.alive w found.target)
+		angle = fixed.turn (facing - 67108864)
+		found = p_map.aim w:mut source angle range
+	climb found.slope
+	if !(sim.alive w found.target)
+		angle = facing
+		climb = 0
+	_ fire w:mut acts source kind angle (fixed.mul (info.kind kind).speed climb)

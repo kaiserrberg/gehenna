@@ -1,0 +1,39 @@
+// Turns the world into what the renderer draws: the things, the eye and the weapon in the hands.
+// Ported from r_main.c and r_things.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/math
+use std/mem
+use src/sim
+use src/info
+use src/wad
+use src/video
+use src/r_data
+use src/r_state
+use src/r_view
+use src/r_main
+use src/r_things
+
+fn:pub draw frame(r_state.Frame):mut screen(video.Screen):mut w(sim.World):mut art(r_data.Art):ref wad_file(wad.Wad):ref defs(list<r_things.SpriteDef>):ref
+	hands w.player.mo
+	eye sim.body w hands
+	frame.things.clear
+	for thinker in w.thinkers
+		if thinker.ismover or thinker.mobj == hands or !(sim.alive w thinker.mobj)
+			next
+		mo sim.get w thinker.mobj
+		// Markers such as a teleport's far end stand in no sector's list and are never seen.
+		if (math.bit_and mo.flags info.MF_NOSECTOR) != 0
+			next
+		frame.things add (r_state.Thing mo.x mo.y mo.z mo.angle mo.sprite mo.frame mo.flags mo.sector)
+	r_view.setup frame.view:mut eye.x eye.y w.player.viewz eye.angle w.player.extralight w.player.fixedcolormap
+	r_main.draw frame:mut screen:mut w.map:mut art wad_file defs
+	weapons(list<r_state.Weapon>) []
+	for psp in w.player.psp
+		if psp.state != 0
+			look info.state psp.state
+			weapons add (r_state.Weapon look.sprite look.frame psp.sx psp.sy)
+	power sim.at w.player.powers sim.PW_INVISIBILITY
+	unseen power > 128 or (math.bit_and power 8) != 0
+	light 0
+	if :sector w.map.sectors.(eye.sector)
+		light = sector.lightlevel
+	r_things.draw_weapons frame:mut screen:mut art wad_file defs weapons light unseen

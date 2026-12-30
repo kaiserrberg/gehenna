@@ -1,0 +1,183 @@
+// Floors, ceilings and the sky: columns are collected while the walls are drawn, rows are drawn after.
+// Ported from r_plane.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/math
+use std/mem
+use src/fixed
+use src/wad
+use src/video
+use src/r_data
+use src/r_state
+use src/r_view
+use src/r_draw
+
+fn byte value(int) -> u8
+	ret value.to_u8:safe or 255
+
+fn:pub clear frame(r_state.Frame):mut
+	for i in 0..(frame.view.width - 1)
+		r_state.put frame.floorclip:mut i frame.view.height
+		r_state.put frame.ceilingclip:mut i -1
+	frame.planecount = 0
+	frame.openings.clear
+	for i in 0..199
+		r_state.put frame.cachedheight:mut i 0
+	angle (fixed.turn (frame.view.angle - fixed.ANG90)).shift_right fixed.ANGLETOFINESHIFT
+	frame.basexscale = fixed.div (fixed.cosine angle) frame.view.centerxfrac
+	frame.baseyscale = -(fixed.div (fixed.sine angle) frame.view.centerxfrac)
+
+fn make frame(r_state.Frame):mut height(int) picnum(int) lightlevel(int) minx(int) maxx(int) -> int
+	number frame.planecount
+	if number >= frame.planes.len
+		top(buf<u8>) buf<u8>
+		top.resize 322 255
+		bottom(buf<u8>) buf<u8>
+		bottom.resize 322 0
+		frame.planes add (r_state.Plane height picnum lightlevel minx maxx top:own bottom:own)
+	elif :plane frame.planes:mut.get_mut number
+		plane.height = height
+		plane.picnum = picnum
+		plane.lightlevel = lightlevel
+		plane.minx = minx
+		plane.maxx = maxx
+		_ plane.top.fill 0 322 255
+		_ plane.bottom.fill 0 322 0
+	frame.planecount += 1
+	ret number
+
+// The number of a plane of this look, made when there is none yet.
+fn:pub find frame(r_state.Frame):mut height(int) picnum(int) lightlevel(int) skyflat(int) -> int
+	level_height height
+	level_light lightlevel
+	// All skies are one plane.
+	if picnum == skyflat
+		level_height = 0
+		level_light = 0
+	for i in 0..(frame.planecount - 1)
+		plane frame.planes.(i) or next
+		if plane.height == level_height and plane.picnum == picnum and plane.lightlevel == level_light
+			ret i
+	ret make frame:mut level_height picnum level_light 320 -1
+
+// The plane that can take the columns start..stop: this one, or a new one of the same look.
+fn:pub claim frame(r_state.Frame):mut number(int) start(int) stop(int) -> int
+	height 0
+	picnum 0
+	lightlevel 0
+	union_low 0
+	union_high 0
+	isFree true
+	if :plane frame.planes:mut.get_mut number
+		height = plane.height
+		picnum = plane.picnum
+		lightlevel = plane.lightlevel
+		union_low = plane.minx min start
+		union_high = plane.maxx max stop
+		low plane.minx max start
+		high plane.maxx min stop
+		for x in low..high
+			if (plane.top.get (x + 1) or 255) != 255
+				isFree = false
+				break
+		if isFree
+			plane.minx = union_low
+			plane.maxx = union_high
+	if isFree
+		ret number
+	ret make frame:mut height picnum lightlevel start stop
+
+fn:pub mark frame(r_state.Frame):mut number(int) x(int) top(int) bottom(int)
+	if :plane frame.planes:mut.get_mut number
+		_ plane.top.write<u8> (x + 1) (byte top)
+		_ plane.bottom.write<u8> (x + 1) (byte bottom)
+
+// Everything the rows of one plane have in common.
+struct Flat
+	height(int)
+	light(int)
+	base(int)
+
+fn map_row frame(r_state.Frame):mut screen(video.Screen):mut art(r_data.Art):ref wad_file(wad.Wad):ref flat(Flat):ref y(int) x1(int) x2(int)
+	if y < 0 or y >= frame.view.height or x2 < x1
+		ret
+	if flat.height != (r_state.at frame.cachedheight y)
+		r_state.put frame.cachedheight:mut y flat.height
+		far fixed.mul flat.height (r_state.at frame.view.yslope y)
+		r_state.put frame.cacheddistance:mut y far
+		r_state.put frame.cachedxstep:mut y (fixed.mul far frame.basexscale)
+		r_state.put frame.cachedystep:mut y (fixed.mul far frame.baseyscale)
+	distance r_state.at frame.cacheddistance y
+	length fixed.mul distance (r_state.at frame.view.distscale x1)
+	angle (fixed.turn (frame.view.angle + (r_state.at frame.view.xtoviewangle x1))).shift_right fixed.ANGLETOFINESHIFT
+	xfrac frame.view.x + (fixed.mul (fixed.cosine angle) length)
+	yfrac -frame.view.y - (fixed.mul (fixed.sine angle) length)
+	colormap frame.view.fixedcolormap
+	if colormap < 0
+		colormap = r_view.distance_light frame.view flat.light distance
+	xstep r_state.at frame.cachedxstep y
+	ystep r_state.at frame.cachedystep y
+	r_draw.span screen:mut frame.view art.colormaps colormap y x1 x2 xfrac yfrac xstep ystep wad_file.bytes flat.base
+
+// Ends the rows that the column x no longer has and begins those it adds.
+fn spans frame(r_state.Frame):mut screen(video.Screen):mut art(r_data.Art):ref wad_file(wad.Wad):ref flat(Flat):ref x(int) t1(int) b1(int) t2(int) b2(int)
+	top1 t1
+	bottom1 b1
+	top2 t2
+	bottom2 b2
+	while top1 < top2 and top1 <= bottom1
+		map_row frame:mut screen:mut art wad_file flat top1 (r_state.at frame.spanstart top1) (x - 1)
+		top1 += 1
+	while bottom1 > bottom2 and bottom1 >= top1
+		map_row frame:mut screen:mut art wad_file flat bottom1 (r_state.at frame.spanstart bottom1) (x - 1)
+		bottom1 -= 1
+	while top2 < top1 and top2 <= bottom2
+		r_state.put frame.spanstart:mut top2 x
+		top2 += 1
+	while bottom2 > bottom1 and bottom2 >= top2
+		r_state.put frame.spanstart:mut bottom2 x
+		bottom2 -= 1
+
+fn column_of frame(r_state.Frame):ref number(int) x(int) -> tuple<int, int>
+	plane frame.planes.(number) or ret (255, 0)
+	top plane.top.get (x + 1) or 255
+	bottom plane.bottom.get (x + 1) or 0
+	ret (top.to_int, bottom.to_int)
+
+fn draw_sky frame(r_state.Frame):mut screen(video.Screen):mut art(r_data.Art):ref number(int) minx(int) maxx(int)
+	sky art.textures.(frame.view.skytexture) or ret
+	for x in minx..maxx
+		yl, yh column_of frame number x
+		if yl > yh
+			next
+		angle (fixed.turn (frame.view.angle + (r_state.at frame.view.xtoviewangle x))).shift_right 22
+		base sky.base + (angle.bit_and sky.widthmask) * sky.height
+		// The sky is always at full light.
+		r_draw.wall_column screen:mut frame.view art.colormaps 0 x yl yh frame.view.pspriteiscale (100 * fixed.FRACUNIT) art.texels base sky.height
+
+fn:pub draw frame(r_state.Frame):mut screen(video.Screen):mut art(r_data.Art):ref wad_file(wad.Wad):ref
+	for number in 0..(frame.planecount - 1)
+		height 0
+		picnum 0
+		lightlevel 0
+		minx 0
+		maxx -1
+		if :plane frame.planes:mut.get_mut number
+			height = plane.height
+			picnum = plane.picnum
+			lightlevel = plane.lightlevel
+			minx = plane.minx
+			maxx = plane.maxx
+			if minx <= maxx
+				_ plane.top.write<u8> (maxx + 2) 255
+				_ plane.top.write<u8> minx 255
+		if minx > maxx
+			next
+		if picnum == art.skyflat
+			draw_sky frame:mut screen:mut art number minx maxx
+			next
+		lump art.firstflat + (r_state.at art.flat_now picnum)
+		row r_view.light_row frame.view lightlevel 0
+		flat Flat ((height - frame.view.z).abs) row (wad.lump_start wad_file lump)
+		for x in minx..(maxx + 1)
+			t1, b1 column_of frame number (x - 1)
+			t2, b2 column_of frame number x
+			spans frame:mut screen:mut art wad_file flat x t1 b1 t2 b2

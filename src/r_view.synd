@@ -1,0 +1,177 @@
+// The point of view: the size of the window, the light tables and the geometry of seeing.
+// Ported from r_main.c and r_draw.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/math
+use src/fixed
+use src/level
+use src/r_state
+
+FIELDOFVIEW:const 2048
+
+fn clamp_map level_number(int) -> int
+	ret ((level_number max 0) min (r_state.NUMCOLORMAPS - 1)) * 256
+
+fn texture_mapping view(r_state.View):mut
+	focal fixed.div view.centerxfrac (fixed.tangent (fixed.FINEANGLES / 4 + FIELDOFVIEW / 2))
+	table(list<int>) []
+	for i in 0..(fixed.FINEANGLES / 2 - 1)
+		slant fixed.tangent i
+		t -1
+		if slant > fixed.FRACUNIT * 2
+			t = -1
+		elif slant < -fixed.FRACUNIT * 2
+			t = view.width + 1
+		else
+			t = (view.centerxfrac - (fixed.mul slant focal) + fixed.FRACUNIT - 1).shift_right fixed.FRACBITS
+			t = (t max -1) min (view.width + 1)
+		table add t
+	view.xtoviewangle.clear
+	for x in 0..view.width
+		i 0
+		while (r_state.at table i) > x
+			i += 1
+		view.xtoviewangle add (fixed.turn (i * 524288 - fixed.ANG90))
+	for i in 0..(table.len - 1)
+		t r_state.at table i
+		if t == -1
+			r_state.put table:mut i 0
+		elif t == view.width + 1
+			r_state.put table:mut i view.width
+	view.viewangletox = table:own
+	view.clipangle = r_state.at view.xtoviewangle 0
+
+fn light_tables view(r_state.View):mut
+	view.scalelight.clear
+	view.zlight.clear
+	for i in 0..(r_state.LIGHTLEVELS - 1)
+		startmap ((r_state.LIGHTLEVELS - 1 - i) * 2) * r_state.NUMCOLORMAPS / r_state.LIGHTLEVELS
+		for j in 0..(r_state.MAXLIGHTSCALE - 1)
+			view.scalelight add (clamp_map (startmap - j * 320 / view.width / 2))
+		for j in 0..(r_state.MAXLIGHTZ - 1)
+			scale fixed.div (160 * fixed.FRACUNIT) ((j + 1) * 1048576)
+			view.zlight add (clamp_map (startmap - (scale.shift_right r_state.LIGHTSCALESHIFT) / 2))
+
+// The size of the window in blocks: 11 is the whole screen, 10 leaves the status bar.
+fn:pub set_size view(r_state.View):mut blocks(int)
+	if blocks >= 11
+		view.width = 320
+		view.height = 200
+	else
+		view.width = (blocks max 3) * 32
+		view.height = math.bit_and ((blocks max 3) * 168 / 10) -8
+	view.windowx = (320 - view.width) / 2
+	view.windowy = 0 if view.width == 320 else (168 - view.height) / 2
+	view.centery = view.height / 2
+	view.centerx = view.width / 2
+	view.centerxfrac = view.centerx * fixed.FRACUNIT
+	view.centeryfrac = view.centery * fixed.FRACUNIT
+	view.projection = view.centerxfrac
+	texture_mapping view:mut
+	view.pspritescale = fixed.FRACUNIT * view.width / 320
+	view.pspriteiscale = fixed.FRACUNIT * 320 / view.width
+	view.yslope.clear
+	for i in 0..(view.height - 1)
+		dy ((i - view.height / 2) * fixed.FRACUNIT + fixed.FRACUNIT / 2).abs
+		view.yslope add (fixed.div (view.width / 2 * fixed.FRACUNIT) dy)
+	view.distscale.clear
+	for i in 0..(view.width - 1)
+		slant (r_state.at view.xtoviewangle i).shift_right fixed.ANGLETOFINESHIFT
+		cosadj (fixed.cosine slant).abs
+		view.distscale add (fixed.div fixed.FRACUNIT cosadj)
+	light_tables view:mut
+
+fn:pub setup view(r_state.View):mut x(int) y(int) z(int) angle(int) extralight(int) fixedlevel(int)
+	view.x = x
+	view.y = y
+	view.z = z
+	view.angle = fixed.turn angle
+	view.extralight = extralight
+	view.sin = fixed.sine (view.angle.shift_right fixed.ANGLETOFINESHIFT)
+	view.cos = fixed.cosine (view.angle.shift_right fixed.ANGLETOFINESHIFT)
+	view.fixedcolormap = fixedlevel * 256 if fixedlevel > 0 else -1
+
+// Which side of the line through (lx, ly) with direction (ldx, ldy) the point is on: 0 front, 1 back.
+fn:pub side_of x(int) y(int) lx(int) ly(int) ldx(int) ldy(int) -> int
+	if ldx == 0
+		if x <= lx
+			ret 1 if ldy > 0 else 0
+		ret 1 if ldy < 0 else 0
+	if ldy == 0
+		if y <= ly
+			ret 1 if ldx < 0 else 0
+		ret 1 if ldx > 0 else 0
+	dx fixed.wrap (x - lx)
+	dy fixed.wrap (y - ly)
+	// The signs alone decide most of the cases.
+	if ((ldy < 0) != (ldx < 0)) != ((dx < 0) != (dy < 0))
+		return_back (ldy < 0) != (dx < 0)
+		ret 1 if return_back else 0
+	left fixed.mul (ldy.shift_right fixed.FRACBITS) dx
+	right fixed.mul dy (ldx.shift_right fixed.FRACBITS)
+	ret 0 if right < left else 1
+
+fn:pub point_on_side x(int) y(int) node(level.Node):ref -> int
+	ret side_of x y node.x node.y node.dx node.dy
+
+fn:pub point_on_seg_side x(int) y(int) seg(level.Seg):ref -> int
+	ret side_of x y seg.x1 seg.y1 (fixed.wrap (seg.x2 - seg.x1)) (fixed.wrap (seg.y2 - seg.y1))
+
+fn:pub angle_to view(r_state.View):ref x(int) y(int) -> int
+	ret fixed.point_angle (fixed.wrap (x - view.x)) (fixed.wrap (y - view.y))
+
+fn:pub distance_to view(r_state.View):ref x(int) y(int) -> int
+	ret fixed.point_distance (fixed.wrap (x - view.x)) (fixed.wrap (y - view.y))
+
+// How large a wall looks in the column that is seen at `visangle`.
+fn:pub scale_at view(r_state.View):ref visangle(int) normalangle(int) distance(int) -> int
+	anglea fixed.turn (fixed.ANG90 + visangle - view.angle)
+	angleb fixed.turn (fixed.ANG90 + visangle - normalangle)
+	sinea fixed.sine (anglea.shift_right fixed.ANGLETOFINESHIFT)
+	sineb fixed.sine (angleb.shift_right fixed.ANGLETOFINESHIFT)
+	num fixed.mul view.projection sineb
+	den fixed.mul distance sinea
+	if den > (num.shift_right 16)
+		scale fixed.div num den
+		ret (scale min (64 * fixed.FRACUNIT)) max 256
+	ret 64 * fixed.FRACUNIT
+
+fn:pub point_in_subsector map(level.Level):ref x(int) y(int) -> int
+	if map.nodes.is_empty
+		ret 0
+	number map.nodes.len - 1
+	// A broken tree must not turn the walk in a circle.
+	for _ in 0..map.nodes.len
+		if number >= level.NF_SUBSECTOR
+			break
+		node map.nodes.(number) or ret 0
+		number = node.child0 if (point_on_side x y node) == 0 else node.child1
+	ret number - level.NF_SUBSECTOR if number >= level.NF_SUBSECTOR else 0
+
+// The row of the light tables for a sector of this brightness.
+fn:pub light_row view(r_state.View):ref lightlevel(int) shade(int) -> int
+	number (lightlevel.shift_right r_state.LIGHTSEGSHIFT) + view.extralight + shade
+	ret (number max 0) min (r_state.LIGHTLEVELS - 1)
+
+fn:pub scale_light view(r_state.View):ref row(int) scale(int) -> int
+	index ((scale.shift_right r_state.LIGHTSCALESHIFT) max 0) min (r_state.MAXLIGHTSCALE - 1)
+	ret r_state.at view.scalelight (row * r_state.MAXLIGHTSCALE + index)
+
+fn:pub distance_light view(r_state.View):ref row(int) distance(int) -> int
+	index ((distance.shift_right r_state.LIGHTZSHIFT) max 0) min (r_state.MAXLIGHTZ - 1)
+	ret r_state.at view.zlight (row * r_state.MAXLIGHTZ + index)
+
+test "the whole field of view reaches the edges of the window"
+	view r_state.View
+	set_size view:mut 10
+	assert view.width == 320
+	assert view.height == 168
+	assert view.xtoviewangle.len == 321
+	// 45 degrees to each side.
+	assert (view.clipangle.shift_right 24) == 32
+	assert (r_state.at view.viewangletox 2048) == 160
+	assert view.zlight.len == 16 * 128
+
+test "a point is in front of a line that looks at it"
+	assert (side_of 0 (-10 * fixed.FRACUNIT) 0 0 (5 * fixed.FRACUNIT) 0) == 0
+	assert (side_of 0 (10 * fixed.FRACUNIT) 0 0 (5 * fixed.FRACUNIT) 0) == 1
+	assert (side_of (3 * fixed.FRACUNIT) 0 0 0 (5 * fixed.FRACUNIT) (5 * fixed.FRACUNIT)) == 0
+	assert (side_of (-3 * fixed.FRACUNIT) 0 0 0 (5 * fixed.FRACUNIT) (5 * fixed.FRACUNIT)) == 1

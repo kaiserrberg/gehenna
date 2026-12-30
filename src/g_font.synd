@@ -1,0 +1,87 @@
+// A tiny font drawn in code, five points high, and the colours the port writes with.
+// Letters are three points wide; N is four, or it could not be told from M.
+// Not a part of the original engine.
+use std/math
+use src/video
+
+LETTERS:const "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ.,!?-%/:'"
+// The five rows of every letter from the top, each digit the points of a row.
+GLYPHS:const "75557 26227 71747 71717 55711 74717 74757 71111 75757 75717 25755 65656 34443 65556 74647 74644 34553 55755 72227 11152 55655 44447 57755 9DB99 25552 65644 25563 65655 34216 72222 55557 55552 55775 55255 55222 71247 00002 00024 22202 71202 00700 51245 11244 02020 22000"
+
+struct:pub Font
+	rows(list<list<int>>):pub
+
+struct:pub:copy Inks
+	white(u8):pub
+	yellow(u8):pub
+	red(u8):pub
+	grey(u8):pub
+	dark(u8):pub
+	blue(u8):pub
+
+fn:pub load -> Font
+	rows(list<list<int>>) []
+	for glyph in (GLYPHS.split " ")
+		letters glyph.to_buf
+		five(list<int>) []
+		for i in 0..4
+			digit (letters.get i or 48).to_int
+			five add (digit - 55 if digit >= 65 else digit - 48)
+		rows add five:own
+	ret Font rows:own
+
+// The colour of the palette nearest to the one asked for.
+fn:pub nearest palette(buf<u8>):ref red(int) green(int) blue(int) -> u8
+	best 0
+	closest 1000000
+	for color in 0..255
+		r (palette.get (color * 3) or 0).to_int - red
+		g (palette.get (color * 3 + 1) or 0).to_int - green
+		b (palette.get (color * 3 + 2) or 0).to_int - blue
+		away r * r + g * g + b * b
+		if away < closest
+			closest = away
+			best = color
+	ret best.to_u8:safe or 0
+
+fn:pub inks palette(buf<u8>):ref -> Inks
+	ret Inks (nearest palette 235 235 235) (nearest palette 240 215 80) (nearest palette 225 60 50) (nearest palette 140 140 150) (nearest palette 25 22 30) (nearest palette 90 130 225)
+
+fn:pub block screen(video.Screen):mut x(int) y(int) wide(int) tall(int) color(u8)
+	for dy in 0..(tall - 1)
+		for dx in 0..(wide - 1)
+			video.put screen:mut (x + dx) (y + dy) color
+
+fn columns letter(u8) -> int
+	// 78 is the letter N.
+	ret 4 if letter == 78 else 3
+
+// How wide a text is in points: the letters and a gap after each but the last.
+fn:pub width text(str):ref size(int) -> int
+	upper text.upper
+	total 0
+	for letter in upper.to_buf
+		total += (columns letter) + 1
+	ret ((total - 1) * size) max 0
+
+// Writes `text` from (x, y), every point `size` points large, with a shadow under it.
+fn:pub write screen(video.Screen):mut font(Font):ref text(str):ref x(int) y(int) size(int) color(u8) shadow(u8)
+	upper text.upper
+	known LETTERS.to_buf
+	left x
+	for letter in upper.to_buf
+		at -1
+		for i in 0..(known.len - 1)
+			if (known.get i or 0) == letter
+				at = i
+				break
+		wide columns letter
+		if at >= 0
+			if :five font.rows.(at)
+				for row in 0..4
+					bits five.(row) or 0
+					for column in 0..(wide - 1)
+						if (math.bit_and bits (math.shift_left 1 (wide - 1 - column))) != 0
+							block screen:mut (left + column * size + 1) (y + row * size + 1) size size shadow
+							block screen:mut (left + column * size) (y + row * size) size size color
+		left += (wide + 1) * size

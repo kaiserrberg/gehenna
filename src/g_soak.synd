@@ -1,0 +1,154 @@
+// A restless player who goes through every map of a WAD without a window, to find what breaks.
+// A tool of the port, not a part of the original engine.
+use std/mem
+use src/fixed
+use src/info
+use src/sim
+use src/level
+use src/wad
+use src/video
+use src/r_data
+use src/r_state
+use src/r_view
+use src/r_main
+use src/r_things
+use src/p_setup
+use src/p_tick
+use src/p_map
+use src/p_sight
+use src/g_view
+use src/g_anim
+
+// Three minutes of the game on every map.
+TICS:const 6300
+// Enough that nothing on a map can end the walk early.
+STRENGTH:const 1000000
+
+fn map_names wad_file(wad.Wad):ref -> list<str>
+	names(list<str>) []
+	for episode in 1..4
+		for number in 1..9
+			name "E{episode}M{number}"
+			if (wad.find wad_file name) >= 0
+				names add name:own
+	for number in 1..32
+		name "MAP0{number}" if number < 10 else "MAP{number}"
+		if (wad.find wad_file name) >= 0
+			names add name:own
+	ret names
+
+// The first living monster the player can see.
+fn prey w(sim.World):mut -> mem.Id<sim.Mobj>
+	found(list<mem.Id<sim.Mobj>>) []
+	for thinker in w.thinkers
+		if thinker.ismover or !(sim.alive w thinker.mobj)
+			next
+		mo sim.body w thinker.mobj
+		if mo.health > 0 and (sim.any_bit mo.flags info.MF_COUNTKILL)
+			found add thinker.mobj
+	hands w.player.mo
+	for id in found
+		if p_sight.check_sight w:mut hands id
+			ret id
+	nobody mem.Id<sim.Mobj>
+	ret nobody
+
+// Looks from where every thing of the map stands, in four directions.
+fn look_around w(sim.World):mut frame(r_state.Frame):mut screen(video.Screen):mut art(r_data.Art):ref wad_file(wad.Wad):ref defs(list<r_things.SpriteDef>):ref -> int
+	hands w.player.mo
+	home sim.get w hands
+	spots w.map.spots clone
+	frames 0
+	for spot in spots
+		eye sim.get w hands
+		eye.x = spot.x
+		eye.y = spot.y
+		eye.sector = sim.sector_at w spot.x spot.y
+		sim.save w:mut hands eye
+		w.player.viewz = (sim.floor_of w eye.sector) + sim.VIEWHEIGHT
+		for quarter in 0..3
+			eye.angle = fixed.turn (fixed.ANG45 * (quarter * 2 + 1))
+			sim.save w:mut hands eye
+			g_view.draw frame:mut screen:mut w:mut art wad_file defs
+			frames += 1
+	sim.save w:mut hands home
+	ret frames
+
+fn steer w(sim.World):mut tic(int) stood(int):mut
+	hands w.player.mo
+	mo sim.get w hands
+	cmd sim.Cmd
+	seen prey w:mut
+	if sim.alive w seen
+		at sim.body w seen
+		mo.angle = fixed.point_angle (at.x - mo.x) (at.y - mo.y)
+		cmd.forwardmove = 25
+		cmd.buttons = sim.BT_ATTACK
+	else
+		cmd.forwardmove = 50
+		if tic % 16 == 0
+			here mo.x + mo.y
+			if here == stood
+				mo.angle = fixed.turn (mo.angle + fixed.ANG45 * 3)
+			stood = here
+	if tic % 12 == 0
+		cmd.buttons += sim.BT_USE
+	if tic % 210 == 105
+		cmd.buttons += sim.BT_CHANGE + (tic / 210 % 8) * 8
+	mo.health = STRENGTH
+	sim.save w:mut hands mo
+	w.player.cmd = cmd
+
+fn:pub:safe run path(str):ref
+	wad_file wad.open:pass path
+	art r_data.load:pass wad_file
+	names(list<str>) []
+	for name in (info.SPRITE_NAMES.split " ")
+		names add (name clone)
+	defs r_things.load:pass wad_file names
+	anims g_anim.load wad_file art
+	frame r_main.renderer 11
+	screen video.blank
+	for name in (map_names wad_file)
+		print "{name}:"
+		map level.load:pass wad_file art name
+		spots map.spots clone
+		commercial name.starts "MAP"
+		letters name.to_buf
+		episode 1 if commercial else (letters.get 1 or 49).to_int - 48
+		number (letters.get 3 or 49).to_int - 48
+		if commercial
+			number = number * 10 + (letters.get 4 or 48).to_int - 48
+		w p_setup.build:pass map:own art (p_setup.new_player) p_tick.act sim.SK_HARD episode number commercial
+		w.skyflat = art.skyflat
+		frames look_around w:mut frame:mut screen:mut art wad_file defs
+		w.player.weaponowned = [1] repeat 9
+		w.player.cards = [1] repeat 6
+		stood 0
+		most 0
+		exits 0
+		deaths 0
+		for tic in 1..TICS
+			if w.player.state != sim.PST_LIVE
+				deaths += 1
+				break
+			w.player.health = STRENGTH
+			w.player.ammo = w.player.maxammo clone
+			// Every few seconds the player is put somewhere else on the map.
+			if tic % 140 == 0 and !spots.is_empty
+				if :spot spots.((tic / 140 * 7) % spots.len)
+					hands w.player.mo
+					_ p_map.teleport_move w:mut p_tick.act hands spot.x spot.y
+			steer w:mut tic stood:mut
+			p_tick.tick w:mut
+			g_anim.step art:mut anims w.leveltime
+			w.sounds.clear
+			if w.thinkers.len > most
+				most = w.thinkers.len
+			if w.exit != 0
+				exits += 1
+				w.exit = 0
+			if tic % 9 == 0
+				g_view.draw frame:mut screen:mut w:mut art wad_file defs
+				frames += 1
+		print "  {frames} frames, kills {w.player.killcount}/{w.totalkills}, most objects {most}, exits {exits}, deaths {deaths}"

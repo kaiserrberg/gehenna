@@ -1,0 +1,167 @@
+// What the drawing of one frame remembers. Ported from r_defs.h and the globals of r_*.c,
+// Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/mem
+
+LIGHTLEVELS:const:pub 16
+LIGHTSEGSHIFT:const:pub 4
+MAXLIGHTSCALE:const:pub 48
+LIGHTSCALESHIFT:const:pub 12
+MAXLIGHTZ:const:pub 128
+LIGHTZSHIFT:const:pub 20
+NUMCOLORMAPS:const:pub 32
+MAXDRAWSEGS:const:pub 256
+
+SIL_NONE:const:pub 0
+SIL_BOTTOM:const:pub 1
+SIL_TOP:const:pub 2
+SIL_BOTH:const:pub 3
+
+FF_FULLBRIGHT:const:pub 0x8000
+FF_FRAMEMASK:const:pub 0x7fff
+MF_SHADOW:const:pub 0x40000
+
+// A masked column of a wall that is drawn already.
+DRAWN:const:pub 32767
+
+struct:pub View
+	width(int):pub 320
+	height(int):pub 168
+	windowx(int):pub 0
+	windowy(int):pub 0
+	centerx(int):pub 160
+	centery(int):pub 84
+	centerxfrac(int):pub 0
+	centeryfrac(int):pub 0
+	projection(int):pub 0
+	clipangle(int):pub 0
+	viewangletox(list<int>):pub []
+	xtoviewangle(list<int>):pub []
+	yslope(list<int>):pub []
+	distscale(list<int>):pub []
+	// Where each colour map begins, by light level and then by nearness.
+	scalelight(list<int>):pub []
+	zlight(list<int>):pub []
+	pspritescale(int):pub 0
+	pspriteiscale(int):pub 0
+	x(int):pub 0
+	y(int):pub 0
+	z(int):pub 0
+	angle(int):pub 0
+	cos(int):pub 0
+	sin(int):pub 0
+	extralight(int):pub 0
+	// The one colour map of a power-up, or -1.
+	fixedcolormap(int):pub -1
+	skytexture(int):pub 0
+
+struct:pub Plane
+	height(int):pub 0
+	picnum(int):pub 0
+	lightlevel(int):pub 0
+	minx(int):pub 0
+	maxx(int):pub -1
+	// Both are indexed by x + 1; a top of 255 means nothing in this column.
+	top(buf<u8>):pub
+	bottom(buf<u8>):pub
+
+struct:pub DrawSeg
+	seg(int):pub
+	x1(int):pub
+	x2(int):pub
+	scale1(int):pub
+	scale2(int):pub
+	scalestep(int):pub
+	silhouette(int):pub 0
+	bsilheight(int):pub 0
+	tsilheight(int):pub 0
+	// The clip lists stand in `openings`: the entry of column x is at base + x.
+	hasTop(bool):pub false
+	topbase(int):pub 0
+	hasBottom(bool):pub false
+	bottombase(int):pub 0
+	isMasked(bool):pub false
+	maskedbase(int):pub 0
+
+struct:pub VisSprite
+	x1(int):pub
+	x2(int):pub
+	gx(int):pub
+	gy(int):pub
+	gz(int):pub
+	gzt(int):pub
+	scale(int):pub
+	xiscale(int):pub
+	startfrac(int):pub
+	texturemid(int):pub
+	patch(int):pub
+	// The colour map, or -1 for the shimmer of an unseen thing.
+	colormap(int):pub
+	flags(int):pub
+
+// A thing of the world as the drawing needs it.
+struct:pub Thing
+	x(int):pub
+	y(int):pub
+	z(int):pub
+	angle(int):pub
+	sprite(int):pub
+	frame(int):pub
+	flags(int):pub
+	sector(int):pub
+
+// A picture held in the hand.
+struct:pub Weapon
+	sprite(int):pub
+	frame(int):pub
+	sx(int):pub
+	sy(int):pub
+
+struct:pub ClipRange
+	first(int):pub
+	last(int):pub
+
+// The wall the walk of the tree is looking at.
+struct:pub Front
+	seg(int):pub 0
+	frontsector(int):pub 0
+	backsector(int):pub -1
+	angle1(int):pub 0
+	floorplane(int):pub -1
+	ceilingplane(int):pub -1
+
+struct:pub Frame
+	view(View):pub
+	floorclip(list<int>):pub
+	ceilingclip(list<int>):pub
+	openings(list<int>):pub
+	planes(list<Plane>):pub
+	planecount(int):pub 0
+	spanstart(list<int>):pub
+	cachedheight(list<int>):pub
+	cacheddistance(list<int>):pub
+	cachedxstep(list<int>):pub
+	cachedystep(list<int>):pub
+	basexscale(int):pub 0
+	baseyscale(int):pub 0
+	solid(list<ClipRange>):pub
+	drawsegs(list<DrawSeg>):pub
+	sprites(list<VisSprite>):pub
+	things(list<Thing>):pub
+	// Which sectors had their things added in this frame.
+	seen(list<bool>):pub
+	sectorthings(list<list<int>>):pub
+	// The row of `scalelight` of the sector whose things are drawn.
+	spritelight(int):pub 0
+	fuzzpos(int):pub 0
+
+fn:pub new_frame -> Frame
+	spanstart [0] repeat 200
+	ret Frame (View) ([0] repeat 320) ([0] repeat 320) [] [] 0 spanstart:own ([0] repeat 200) ([0] repeat 200) ([0] repeat 200) ([0] repeat 200) 0 0 [] [] [] [] [] [] 0 0
+
+// Writes `value` at `i`; what falls outside of the list is dropped.
+fn:pub put list(list<int>):mut i(int) value(int)
+	if i >= 0 and i < list.len
+		list.(i) = value
+
+fn:pub at list(list<int>):ref i(int) -> int
+	ret list.(i) or 0

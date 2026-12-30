@@ -1,0 +1,78 @@
+// The 320×200 screen of indices and the drawing of pictures ("patches") into it. Ported from v_video.c,
+// Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/mem
+use src/wad
+
+SCREENWIDTH:const:pub 320
+SCREENHEIGHT:const:pub 200
+
+struct:pub Screen
+	pixels(buf<u8>):pub
+
+fn:pub blank -> Screen
+	pixels(buf<u8>) buf<u8>
+	pixels.resize (SCREENWIDTH * SCREENHEIGHT) 0
+	ret Screen pixels:own
+
+fn:pub put screen(Screen):mut x(int) y(int) color(u8)
+	if x < 0 or y < 0 or x >= SCREENWIDTH or y >= SCREENHEIGHT
+		ret
+	_ screen.pixels.write<u8> (y * SCREENWIDTH + x) color
+
+// Draws the patch that begins at `at` of `bytes`. Its own offsets move it left and up;
+// what falls outside of the screen is dropped, and the holes between its posts stay as they were.
+fn:pub draw_patch screen(Screen):mut bytes(buf<u8>):ref at(int) x(int) y(int) flip(bool) false
+	width wad.i16_at bytes at
+	left x - (wad.i16_at bytes (at + 4))
+	top y - (wad.i16_at bytes (at + 6))
+	for column in 0..(width - 1)
+		to left + column
+		if to < 0 or to >= SCREENWIDTH
+			next
+		source width - 1 - column if flip else column
+		post at + (wad.i32_at bytes (at + 8 + source * 4))
+		loop
+			delta wad.u8_at bytes post
+			if delta == 255 or post >= bytes.len
+				break
+			length wad.u8_at bytes (post + 1)
+			for i in 0..(length - 1)
+				color bytes.get (post + 3 + i) or 0
+				put screen:mut to (top + delta + i) color
+			post += length + 4
+
+// A patch of two columns: the first one has a hole in the middle.
+fn sample_patch -> buf<u8>
+	patch(buf<u8>) buf<u8>
+	for value in [2, 3, 0, 0]
+		patch.add ((value % 256).to_u8:safe or 0)
+		patch.add 0
+	wad.put_i32 patch:mut 16
+	wad.put_i32 patch:mut 27
+	for value in [0, 1, 0, 7, 0, 2, 1, 0, 9, 0, 255]
+		patch.add (value.to_u8:safe or 0)
+	for value in [0, 3, 0, 1, 2, 3, 0, 255]
+		patch.add (value.to_u8:safe or 0)
+	ret patch
+
+fn color_at screen(Screen):ref x(int) y(int) -> int
+	found screen.pixels.get (y * SCREENWIDTH + x) or 0
+	ret found.to_int
+
+test "a patch is drawn with its holes and cut at the edges"
+	screen blank
+	draw_patch screen:mut (sample_patch) 0 10 20
+	assert (color_at screen 10 20) == 7
+	assert (color_at screen 10 21) == 0
+	assert (color_at screen 10 22) == 9
+	assert (color_at screen 11 22) == 3
+	draw_patch screen:mut (sample_patch) 0 -1 199
+	assert (color_at screen 0 199) == 1
+	draw_patch screen:mut (sample_patch) 0 319 -2
+	assert (color_at screen 319 0) == 9
+
+test "a flipped patch has its columns in the other order"
+	screen blank
+	draw_patch screen:mut (sample_patch) 0 10 20 flip: true
+	assert (color_at screen 10 22) == 3
+	assert (color_at screen 11 20) == 7

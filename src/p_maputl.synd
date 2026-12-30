@@ -1,0 +1,282 @@
+// Geometry of the map for play: sides of lines, openings, the blockmap and lines through it.
+// Ported from p_maputl.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/mem
+use std/math
+use src/fixed
+use src/level
+use src/sim
+use src/r_view
+
+PT_ADDLINES:const:pub 1
+PT_ADDTHINGS:const:pub 2
+
+BLOCKSIZE:const 8388608
+BLOCKSHIFT:const:pub 23
+BLOCKTOFRAC:const 7
+
+struct:pub:copy Divline
+	x(int):pub 0
+	y(int):pub 0
+	dx(int):pub 0
+	dy(int):pub 0
+
+struct:pub:copy Opening
+	top(int):pub 0
+	bottom(int):pub 0
+	range(int):pub 0
+	lowfloor(int):pub 0
+
+// Something a line through the map meets: a wall or an object, and how far along it is.
+struct:pub:copy Intercept
+	frac(int):pub 0
+	isline(bool):pub false
+	line(int):pub 0
+	mobj(mem.Id<sim.Mobj>):pub
+
+fn:pub approx_distance dx(int) dy(int) -> int
+	x dx.abs
+	y dy.abs
+	if x < y
+		ret x + y - (x.shift_right 1)
+	ret x + y - (y.shift_right 1)
+
+fn:pub point_on_line_side x(int) y(int) line(level.Line):ref -> int
+	if line.dx == 0
+		if x <= line.x1
+			ret 1 if line.dy > 0 else 0
+		ret 1 if line.dy < 0 else 0
+	if line.dy == 0
+		if y <= line.y1
+			ret 1 if line.dx < 0 else 0
+		ret 1 if line.dx > 0 else 0
+	left fixed.mul (line.dy.shift_right 16) (x - line.x1)
+	right fixed.mul (y - line.y1) (line.dx.shift_right 16)
+	ret 0 if right < left else 1
+
+// Which side of the line the box is wholly on, or -1 when the line cuts it.
+fn:pub box_on_line_side top(int) bottom(int) left(int) right(int) line(level.Line):ref -> int
+	one 0
+	two 0
+	if line.slopetype == level.ST_HORIZONTAL
+		one = 1 if top > line.y1 else 0
+		two = 1 if bottom > line.y1 else 0
+		if line.dx < 0
+			one = 1 - one
+			two = 1 - two
+	elif line.slopetype == level.ST_VERTICAL
+		one = 1 if right < line.x1 else 0
+		two = 1 if left < line.x1 else 0
+		if line.dy < 0
+			one = 1 - one
+			two = 1 - two
+	elif line.slopetype == level.ST_POSITIVE
+		one = point_on_line_side left top line
+		two = point_on_line_side right bottom line
+	else
+		one = point_on_line_side right top line
+		two = point_on_line_side left bottom line
+	ret one if one == two else -1
+
+fn:pub point_on_divline_side x(int) y(int) line(Divline) -> int
+	if line.dx == 0
+		if x <= line.x
+			ret 1 if line.dy > 0 else 0
+		ret 1 if line.dy < 0 else 0
+	if line.dy == 0
+		if y <= line.y
+			ret 1 if line.dx < 0 else 0
+		ret 1 if line.dx > 0 else 0
+	dx x - line.x
+	dy y - line.y
+	// The signs alone often settle it.
+	if (((line.dy < 0) != (line.dx < 0)) != (dx < 0)) != (dy < 0)
+		if (line.dy < 0) != (dx < 0)
+			ret 1
+		ret 0
+	left fixed.mul (line.dy.shift_right 8) (dx.shift_right 8)
+	right fixed.mul (dy.shift_right 8) (line.dx.shift_right 8)
+	ret 0 if right < left else 1
+
+// How far along `trace` the line `other` crosses it.
+fn:pub intercept_vector trace(Divline) other(Divline) -> int
+	den (fixed.mul (other.dy.shift_right 8) trace.dx) - (fixed.mul (other.dx.shift_right 8) trace.dy)
+	if den == 0
+		ret 0
+	num (fixed.mul ((other.x - trace.x).shift_right 8) other.dy) + (fixed.mul ((trace.y - other.y).shift_right 8) other.dx)
+	ret fixed.div num den
+
+// The window between the two sectors of a line.
+fn:pub opening w(sim.World):ref line(level.Line):ref -> Opening
+	if line.side1 == -1
+		ret Opening
+	front line.frontsector
+	back line.backsector
+	top (sim.ceiling_of w front) min (sim.ceiling_of w back)
+	first sim.floor_of w front
+	second sim.floor_of w back
+	bottom first max second
+	ret Opening top bottom (top - bottom) (first min second)
+
+fn:pub unset_position w(sim.World):mut id(mem.Id<sim.Mobj>)
+	sector -1
+	block -1
+	if :found w.mobjs.get id
+		sector = found.sector
+		block = found.block
+	if sector >= 0
+		if :things w.sectorthings:mut.get_mut sector
+			things retain (fn capture [id:ref] other(mem.Id<sim.Mobj>):ref => other != id)
+	if block >= 0
+		if :things w.blockthings:mut.get_mut block
+			things retain (fn capture [id:ref] other(mem.Id<sim.Mobj>):ref => other != id)
+	if :slot w.mobjs:mut.get_mut id
+		slot.sector = -1
+		slot.block = -1
+
+fn:pub set_position w(sim.World):mut id(mem.Id<sim.Mobj>)
+	mo sim.body w id
+	sector sim.sector_at w mo.x mo.y
+	block -1
+	// An object of no sector is not drawn; one of no block is not hit.
+	if (math.bit_and mo.flags 8) == 0
+		if :things w.sectorthings:mut.get_mut sector
+			things add id
+	if (math.bit_and mo.flags 16) == 0
+		x (mo.x - w.map.blockorgx).shift_right BLOCKSHIFT
+		y (mo.y - w.map.blockorgy).shift_right BLOCKSHIFT
+		if x >= 0 and x < w.map.blockwidth and y >= 0 and y < w.map.blockheight
+			block = y * w.map.blockwidth + x
+			if :things w.blockthings:mut.get_mut block
+				things add id
+	if :slot w.mobjs:mut.get_mut id
+		slot.sector = sector
+		slot.block = block
+
+// The lines of a block that were not met yet since `validcount` last went up.
+fn:pub block_lines w(sim.World):mut x(int) y(int) -> list<int>
+	found(list<int>) []
+	if x < 0 or y < 0 or x >= w.map.blockwidth or y >= w.map.blockheight
+		ret found
+	place w.map.blockmap.(4 + y * w.map.blockwidth + x) or ret found
+	i place max 0
+	while i < w.map.blockmap.len
+		number w.map.blockmap.(i) or break
+		if number == -1
+			break
+		seen w.linemarks.(number) or w.validcount
+		if seen != w.validcount
+			sim.put w.linemarks:mut number w.validcount
+			found add number
+		i += 1
+	ret found
+
+// The objects of a block, the newest first.
+fn:pub block_things w(sim.World):ref x(int) y(int) -> list<mem.Id<sim.Mobj>>
+	found(list<mem.Id<sim.Mobj>>) []
+	if x < 0 or y < 0 or x >= w.map.blockwidth or y >= w.map.blockheight
+		ret found
+	things w.blockthings.(y * w.map.blockwidth + x) or ret found
+	for i in 1..things.len
+		if :id things.(things.len - i)
+			found add id
+	ret found
+
+fn add_lines w(sim.World):mut x(int) y(int) trace(Divline) found(list<Intercept>):mut
+	long trace.dx > 1048576 or trace.dy > 1048576 or trace.dx < -1048576 or trace.dy < -1048576
+	for number in (block_lines w:mut x y)
+		line sim.line w number
+		one 0
+		two 0
+		if long
+			one = point_on_divline_side line.x1 line.y1 trace
+			two = point_on_divline_side line.x2 line.y2 trace
+		else
+			one = point_on_line_side trace.x trace.y line
+			two = point_on_line_side (trace.x + trace.dx) (trace.y + trace.dy) line
+		if one == two
+			next
+		frac intercept_vector trace (Divline line.x1 line.y1 line.dx line.dy)
+		if frac < 0
+			next
+		found add (Intercept frac true number)
+
+fn add_things w(sim.World):ref x(int) y(int) trace(Divline) found(list<Intercept>):mut
+	positive ((trace.dx < 0) == (trace.dy < 0)) and trace.dx != trace.dy
+	for id in (block_things w x y)
+		mo sim.body w id
+		// The diagonal of the box that the line is most likely to cross.
+		x1 mo.x - mo.radius
+		x2 mo.x + mo.radius
+		y1 mo.y + mo.radius if positive else mo.y - mo.radius
+		y2 mo.y - mo.radius if positive else mo.y + mo.radius
+		if (point_on_divline_side x1 y1 trace) == (point_on_divline_side x2 y2 trace)
+			next
+		frac intercept_vector trace (Divline x1 y1 (x2 - x1) (y2 - y1))
+		if frac < 0
+			next
+		found add (Intercept frac false 0 id)
+
+// Everything the way from one point to another meets, nearest first, and the way itself.
+fn:pub path w(sim.World):mut from_x(int) from_y(int) to_x(int) to_y(int) flags(int) -> tuple<list<Intercept>, Divline>
+	found(list<Intercept>) []
+	orgx w.map.blockorgx
+	orgy w.map.blockorgy
+	w.validcount += 1
+	// A start exactly on a block line is moved off it.
+	x from_x
+	y from_y
+	if (math.bit_and (x - orgx) (BLOCKSIZE - 1)) == 0
+		x += fixed.FRACUNIT
+	if (math.bit_and (y - orgy) (BLOCKSIZE - 1)) == 0
+		y += fixed.FRACUNIT
+	trace Divline x y (to_x - x) (to_y - y)
+	x1 x - orgx
+	y1 y - orgy
+	x2 to_x - orgx
+	y2 to_y - orgy
+	xt1 x1.shift_right BLOCKSHIFT
+	yt1 y1.shift_right BLOCKSHIFT
+	xt2 x2.shift_right BLOCKSHIFT
+	yt2 y2.shift_right BLOCKSHIFT
+	mapxstep 0
+	mapystep 0
+	partial fixed.FRACUNIT
+	ystep 256 * fixed.FRACUNIT
+	xstep 256 * fixed.FRACUNIT
+	if xt2 > xt1
+		mapxstep = 1
+		partial = fixed.FRACUNIT - (math.bit_and (x1.shift_right BLOCKTOFRAC) 65535)
+		ystep = fixed.div (y2 - y1) (x2 - x1).abs
+	elif xt2 < xt1
+		mapxstep = -1
+		partial = math.bit_and (x1.shift_right BLOCKTOFRAC) 65535
+		ystep = fixed.div (y2 - y1) (x2 - x1).abs
+	yintercept (y1.shift_right BLOCKTOFRAC) + (fixed.mul partial ystep)
+	partial = fixed.FRACUNIT
+	if yt2 > yt1
+		mapystep = 1
+		partial = fixed.FRACUNIT - (math.bit_and (y1.shift_right BLOCKTOFRAC) 65535)
+		xstep = fixed.div (x2 - x1) (y2 - y1).abs
+	elif yt2 < yt1
+		mapystep = -1
+		partial = math.bit_and (y1.shift_right BLOCKTOFRAC) 65535
+		xstep = fixed.div (x2 - x1) (y2 - y1).abs
+	xintercept (x1.shift_right BLOCKTOFRAC) + (fixed.mul partial xstep)
+	mapx xt1
+	mapy yt1
+	for _ in 1..64
+		if (math.bit_and flags PT_ADDLINES) != 0
+			add_lines w:mut mapx mapy trace found:mut
+		if (math.bit_and flags PT_ADDTHINGS) != 0
+			add_things w mapx mapy trace found:mut
+		if mapx == xt2 and mapy == yt2
+			break
+		if (yintercept.shift_right 16) == mapy
+			yintercept += ystep
+			mapx += mapxstep
+		elif (xintercept.shift_right 16) == mapx
+			xintercept += xstep
+			mapy += mapystep
+	found retain (fn hit(Intercept):ref => hit.frac <= 65536)
+	found sort_by .frac
+	ret (found, trace)

@@ -1,0 +1,364 @@
+// What walking over, shooting or using a line does, the switches that show it, and harmful floors.
+// Ported from p_switch.c and p_spec.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/mem
+use std/math
+use src/fixed
+use src/level
+use src/info
+use src/sim
+use src/p_inter
+use src/p_spec
+
+F_DOOR:const 1
+F_FLOOR:const 2
+F_CEILING:const 3
+F_PLAT:const 4
+F_STAIRS:const 5
+F_LIGHT:const 6
+F_STROBE:const 7
+F_DARK:const 8
+F_STOP_PLAT:const 9
+F_STOP_CRUSH:const 10
+F_TELEPORT:const 11
+F_EXIT:const 12
+F_DONUT:const 13
+F_LOCKED:const 14
+F_BOTH:const 15
+
+BUTTON_TICS:const 35
+
+// What a walked-over line does: the family, the kind within it, and whether it works only once.
+fn walked special(int) -> tuple<int, int, bool>
+	match special
+		2 -> ret (F_DOOR, p_spec.DOOR_OPEN, true)
+		86 -> ret (F_DOOR, p_spec.DOOR_OPEN, false)
+		3 -> ret (F_DOOR, p_spec.DOOR_CLOSE, true)
+		75 -> ret (F_DOOR, p_spec.DOOR_CLOSE, false)
+		4 -> ret (F_DOOR, p_spec.DOOR_NORMAL, true)
+		90 -> ret (F_DOOR, p_spec.DOOR_NORMAL, false)
+		16 -> ret (F_DOOR, p_spec.DOOR_CLOSE30, true)
+		76 -> ret (F_DOOR, p_spec.DOOR_CLOSE30, false)
+		108 -> ret (F_DOOR, p_spec.DOOR_BLAZE_RAISE, true)
+		105 -> ret (F_DOOR, p_spec.DOOR_BLAZE_RAISE, false)
+		109 -> ret (F_DOOR, p_spec.DOOR_BLAZE_OPEN, true)
+		106 -> ret (F_DOOR, p_spec.DOOR_BLAZE_OPEN, false)
+		110 -> ret (F_DOOR, p_spec.DOOR_BLAZE_CLOSE, true)
+		107 -> ret (F_DOOR, p_spec.DOOR_BLAZE_CLOSE, false)
+		5 -> ret (F_FLOOR, p_spec.FLOOR_RAISE, true)
+		91 -> ret (F_FLOOR, p_spec.FLOOR_RAISE, false)
+		19 -> ret (F_FLOOR, p_spec.FLOOR_LOWER, true)
+		83 -> ret (F_FLOOR, p_spec.FLOOR_LOWER, false)
+		30 -> ret (F_FLOOR, p_spec.FLOOR_TEXTURE, true)
+		96 -> ret (F_FLOOR, p_spec.FLOOR_TEXTURE, false)
+		36 -> ret (F_FLOOR, p_spec.FLOOR_TURBO_LOWER, true)
+		98 -> ret (F_FLOOR, p_spec.FLOOR_TURBO_LOWER, false)
+		37 -> ret (F_FLOOR, p_spec.FLOOR_LOWER_CHANGE, true)
+		84 -> ret (F_FLOOR, p_spec.FLOOR_LOWER_CHANGE, false)
+		38 -> ret (F_FLOOR, p_spec.FLOOR_LOWEST, true)
+		82 -> ret (F_FLOOR, p_spec.FLOOR_LOWEST, false)
+		56 -> ret (F_FLOOR, p_spec.FLOOR_CRUSH, true)
+		94 -> ret (F_FLOOR, p_spec.FLOOR_CRUSH, false)
+		58 -> ret (F_FLOOR, p_spec.FLOOR_RAISE24, true)
+		92 -> ret (F_FLOOR, p_spec.FLOOR_RAISE24, false)
+		59 -> ret (F_FLOOR, p_spec.FLOOR_RAISE24_CHANGE, true)
+		93 -> ret (F_FLOOR, p_spec.FLOOR_RAISE24_CHANGE, false)
+		119 -> ret (F_FLOOR, p_spec.FLOOR_NEAREST, true)
+		128 -> ret (F_FLOOR, p_spec.FLOOR_NEAREST, false)
+		130 -> ret (F_FLOOR, p_spec.FLOOR_TURBO_RAISE, true)
+		129 -> ret (F_FLOOR, p_spec.FLOOR_TURBO_RAISE, false)
+		6 -> ret (F_CEILING, p_spec.CEIL_FAST_CRUSH, true)
+		77 -> ret (F_CEILING, p_spec.CEIL_FAST_CRUSH, false)
+		25 -> ret (F_CEILING, p_spec.CEIL_CRUSH_RAISE, true)
+		73 -> ret (F_CEILING, p_spec.CEIL_CRUSH_RAISE, false)
+		44 -> ret (F_CEILING, p_spec.CEIL_CRUSH, true)
+		72 -> ret (F_CEILING, p_spec.CEIL_CRUSH, false)
+		141 -> ret (F_CEILING, p_spec.CEIL_SILENT_CRUSH, true)
+		40 -> ret (F_BOTH, 0, true)
+		10 -> ret (F_PLAT, p_spec.PLAT_LIFT * 100, true)
+		88 -> ret (F_PLAT, p_spec.PLAT_LIFT * 100, false)
+		22 -> ret (F_PLAT, p_spec.PLAT_NEAREST_CHANGE * 100, true)
+		95 -> ret (F_PLAT, p_spec.PLAT_NEAREST_CHANGE * 100, false)
+		53 -> ret (F_PLAT, p_spec.PLAT_PERPETUAL * 100, true)
+		87 -> ret (F_PLAT, p_spec.PLAT_PERPETUAL * 100, false)
+		121 -> ret (F_PLAT, p_spec.PLAT_BLAZE_LIFT * 100, true)
+		120 -> ret (F_PLAT, p_spec.PLAT_BLAZE_LIFT * 100, false)
+		54 -> ret (F_STOP_PLAT, 0, true)
+		89 -> ret (F_STOP_PLAT, 0, false)
+		57 -> ret (F_STOP_CRUSH, 0, true)
+		74 -> ret (F_STOP_CRUSH, 0, false)
+		8 -> ret (F_STAIRS, 0, true)
+		100 -> ret (F_STAIRS, 1, true)
+		12 -> ret (F_LIGHT, 0, true)
+		80 -> ret (F_LIGHT, 0, false)
+		13 -> ret (F_LIGHT, 255, true)
+		81 -> ret (F_LIGHT, 255, false)
+		35 -> ret (F_LIGHT, 35, true)
+		79 -> ret (F_LIGHT, 35, false)
+		17 -> ret (F_STROBE, 0, true)
+		104 -> ret (F_DARK, 0, true)
+		39 -> ret (F_TELEPORT, 0, true)
+		97 -> ret (F_TELEPORT, 0, false)
+		125 -> ret (F_TELEPORT, 1, true)
+		126 -> ret (F_TELEPORT, 1, false)
+		52 -> ret (F_EXIT, 1, false)
+		124 -> ret (F_EXIT, 2, false)
+		_ -> ret (0, 0, false)
+
+// The same for a switch or a button that was used; the third value says it can be pressed again.
+fn used special(int) -> tuple<int, int, bool>
+	match special
+		7 -> ret (F_STAIRS, 0, false)
+		127 -> ret (F_STAIRS, 1, false)
+		9 -> ret (F_DONUT, 0, false)
+		11 -> ret (F_EXIT, 1, false)
+		51 -> ret (F_EXIT, 2, false)
+		14 -> ret (F_PLAT, p_spec.PLAT_RAISE_CHANGE * 100 + 32, false)
+		15 -> ret (F_PLAT, p_spec.PLAT_RAISE_CHANGE * 100 + 24, false)
+		67 -> ret (F_PLAT, p_spec.PLAT_RAISE_CHANGE * 100 + 32, true)
+		66 -> ret (F_PLAT, p_spec.PLAT_RAISE_CHANGE * 100 + 24, true)
+		20 -> ret (F_PLAT, p_spec.PLAT_NEAREST_CHANGE * 100, false)
+		68 -> ret (F_PLAT, p_spec.PLAT_NEAREST_CHANGE * 100, true)
+		21 -> ret (F_PLAT, p_spec.PLAT_LIFT * 100, false)
+		62 -> ret (F_PLAT, p_spec.PLAT_LIFT * 100 + 1, true)
+		122 -> ret (F_PLAT, p_spec.PLAT_BLAZE_LIFT * 100, false)
+		123 -> ret (F_PLAT, p_spec.PLAT_BLAZE_LIFT * 100, true)
+		18 -> ret (F_FLOOR, p_spec.FLOOR_NEAREST, false)
+		69 -> ret (F_FLOOR, p_spec.FLOOR_NEAREST, true)
+		23 -> ret (F_FLOOR, p_spec.FLOOR_LOWEST, false)
+		60 -> ret (F_FLOOR, p_spec.FLOOR_LOWEST, true)
+		71 -> ret (F_FLOOR, p_spec.FLOOR_TURBO_LOWER, false)
+		70 -> ret (F_FLOOR, p_spec.FLOOR_TURBO_LOWER, true)
+		55 -> ret (F_FLOOR, p_spec.FLOOR_CRUSH, false)
+		65 -> ret (F_FLOOR, p_spec.FLOOR_CRUSH, true)
+		101 -> ret (F_FLOOR, p_spec.FLOOR_RAISE, false)
+		64 -> ret (F_FLOOR, p_spec.FLOOR_RAISE, true)
+		102 -> ret (F_FLOOR, p_spec.FLOOR_LOWER, false)
+		45 -> ret (F_FLOOR, p_spec.FLOOR_LOWER, true)
+		131 -> ret (F_FLOOR, p_spec.FLOOR_TURBO_RAISE, false)
+		132 -> ret (F_FLOOR, p_spec.FLOOR_TURBO_RAISE, true)
+		140 -> ret (F_FLOOR, p_spec.FLOOR_RAISE512, false)
+		29 -> ret (F_DOOR, p_spec.DOOR_NORMAL, false)
+		63 -> ret (F_DOOR, p_spec.DOOR_NORMAL, true)
+		50 -> ret (F_DOOR, p_spec.DOOR_CLOSE, false)
+		42 -> ret (F_DOOR, p_spec.DOOR_CLOSE, true)
+		103 -> ret (F_DOOR, p_spec.DOOR_OPEN, false)
+		61 -> ret (F_DOOR, p_spec.DOOR_OPEN, true)
+		111 -> ret (F_DOOR, p_spec.DOOR_BLAZE_RAISE, false)
+		114 -> ret (F_DOOR, p_spec.DOOR_BLAZE_RAISE, true)
+		112 -> ret (F_DOOR, p_spec.DOOR_BLAZE_OPEN, false)
+		115 -> ret (F_DOOR, p_spec.DOOR_BLAZE_OPEN, true)
+		113 -> ret (F_DOOR, p_spec.DOOR_BLAZE_CLOSE, false)
+		116 -> ret (F_DOOR, p_spec.DOOR_BLAZE_CLOSE, true)
+		133, 135, 137 -> ret (F_LOCKED, 0, false)
+		99, 134, 136 -> ret (F_LOCKED, 0, true)
+		41 -> ret (F_CEILING, p_spec.CEIL_LOWER_FLOOR, false)
+		43 -> ret (F_CEILING, p_spec.CEIL_LOWER_FLOOR, true)
+		49 -> ret (F_CEILING, p_spec.CEIL_CRUSH_RAISE, false)
+		138 -> ret (F_LIGHT, 255, true)
+		139 -> ret (F_LIGHT, 35, true)
+		_ -> ret (0, 0, false)
+
+// Does what the line asks for; false when nothing started.
+fn perform w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) family(int) variant(int) number(int) side(int) thing(mem.Id<sim.Mobj>) -> bool
+	line sim.line w number
+	tag line.tag
+	if family == F_DOOR
+		ret p_spec.do_door w:mut tag variant
+	if family == F_FLOOR
+		ret p_spec.do_floor w:mut number variant
+	if family == F_CEILING
+		ret p_spec.do_ceiling w:mut tag variant
+	if family == F_PLAT
+		ret p_spec.do_plat w:mut number (variant / 100) (variant % 100)
+	if family == F_STAIRS
+		ret p_spec.build_stairs w:mut tag (variant == 1)
+	if family == F_DONUT
+		ret p_spec.do_donut w:mut tag
+	if family == F_LOCKED
+		if !(p_spec.unlocks w:mut line.special thing)
+			ret false
+		ret p_spec.do_door w:mut tag p_spec.DOOR_BLAZE_OPEN
+	if family == F_LIGHT
+		p_spec.lights_on w:mut tag variant
+	elif family == F_STROBE
+		p_spec.start_strobes w:mut tag
+	elif family == F_DARK
+		p_spec.lights_off w:mut tag
+	elif family == F_STOP_PLAT
+		p_spec.stop_plat w:mut tag
+	elif family == F_STOP_CRUSH
+		p_spec.stop_crush w:mut tag
+	elif family == F_BOTH
+		_ p_spec.do_ceiling w:mut tag p_spec.CEIL_HIGHEST
+		_ p_spec.do_floor w:mut number p_spec.FLOOR_LOWEST
+	elif family == F_EXIT
+		w.exit = variant
+	elif family == F_TELEPORT
+		ret p_spec.teleport w:mut acts tag side thing
+	ret true
+
+fn forget w(sim.World):mut number(int)
+	if :found w.map.lines:mut.get_mut number
+		found.special = 0
+
+// Flips the picture of a switch, and remembers to flip it back when it can be used again.
+fn flip w(sim.World):mut number(int) again(bool) exit(bool)
+	line sim.line w number
+	if !again
+		forget w:mut number
+	side w.map.sides.(line.side0) or ret
+	shown [side.toptexture, side.midtexture, side.bottomtexture]
+	for i in 0..(w.switches.len - 1)
+		picture sim.at w.switches i
+		for place in 0..2
+			if (sim.at shown place) != picture
+				next
+			sim.sector_sound w:mut (info.SFX_SWTCHX if exit else info.SFX_SWTCHN) line.frontsector
+			set_picture w:mut line.side0 place (sim.at w.switches (math.bit_xor i 1))
+			if again
+				press w:mut number place picture
+			ret
+
+fn set_picture w(sim.World):mut side(int) place(int) picture(int)
+	if :found w.map.sides:mut.get_mut side
+		if place == 0
+			found.toptexture = picture
+		elif place == 1
+			found.midtexture = picture
+		else
+			found.bottomtexture = picture
+
+fn press w(sim.World):mut number(int) place(int) picture(int)
+	for button in w.buttons
+		if button.line == number and button.timer > 0
+			ret
+	w.buttons add (sim.Button number place picture BUTTON_TICS)
+
+fn:pub use_line w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) thing(mem.Id<sim.Mobj>) number(int) side(int) -> bool
+	line sim.line w number
+	special line.special
+	// The back of a line can only open a door from the inside.
+	if side != 0 and special != 124
+		ret false
+	isplayer (sim.body w thing).isplayer
+	if !isplayer
+		// Monsters open plain doors, never secret ones.
+		if (math.bit_and line.flags level.ML_SECRET) != 0 or !(special == 1 or special == 32 or special == 33 or special == 34)
+			ret false
+	manual special == 1 or special == 26 or special == 27 or special == 28 or (special >= 31 and special <= 34) or special == 117 or special == 118
+	if manual
+		p_spec.vertical_door w:mut number thing
+		ret true
+	family, variant, again used special
+	if family == 0
+		ret true
+	if family == F_EXIT
+		flip w:mut number again true
+		w.exit = variant
+		ret true
+	started perform w:mut acts family variant number side thing
+	if started or family == F_LIGHT
+		flip w:mut number again false
+	ret true
+
+fn:pub cross_line w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) number(int) side(int) thing(mem.Id<sim.Mobj>)
+	line sim.line w number
+	special line.special
+	mo sim.body w thing
+	if !(sim.alive w thing)
+		ret
+	if !mo.isplayer
+		// Shots never set lines off, and monsters only a few of them.
+		if mo.kind == info.MT_ROCKET or mo.kind == info.MT_PLASMA or mo.kind == info.MT_BFG or mo.kind == info.MT_TROOPSHOT or mo.kind == info.MT_HEADSHOT or mo.kind == info.MT_BRUISERSHOT
+			ret
+		if !(special == 39 or special == 97 or special == 125 or special == 126 or special == 4 or special == 10 or special == 88)
+			ret
+	family, variant, once walked special
+	if family == 0
+		ret
+	// Two teleporters are for monsters alone.
+	if family == F_TELEPORT and variant == 1 and mo.isplayer
+		ret
+	_ perform w:mut acts family variant number side thing
+	if once
+		forget w:mut number
+
+fn:pub shoot_line w(sim.World):mut number(int) thing(mem.Id<sim.Mobj>)
+	line sim.line w number
+	special line.special
+	if !(sim.body w thing).isplayer and special != 46
+		ret
+	if special == 24
+		_ p_spec.do_floor w:mut number p_spec.FLOOR_RAISE
+		flip w:mut number false false
+	elif special == 46
+		_ p_spec.do_door w:mut line.tag p_spec.DOOR_OPEN
+		flip w:mut number true false
+	elif special == 47
+		_ p_spec.do_plat w:mut number p_spec.PLAT_NEAREST_CHANGE 0
+		flip w:mut number false false
+
+// Acts on the lines that were walked over or shot since the last time.
+fn:pub act_on_crossed w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>)
+	// Acting on a line may move something over another one.
+	for _ in 1..8
+		if w.crossed.is_empty
+			ret
+		events w.crossed clone
+		w.crossed:mut clear
+		// A teleport forgets the other lines of the same step, as in the original.
+		isWarped false
+		for event in events
+			if event.shot
+				shoot_line w:mut event.line event.mobj
+			elif !isWarped
+				before w.warps
+				cross_line w:mut acts event.line event.side event.mobj
+				isWarped = w.warps != before
+
+// Switches spring back and walls scroll.
+fn:pub update w(sim.World):mut
+	for i in 0..(w.map.lines.len - 1)
+		line w.map.lines.(i) or next
+		if line.special == 48
+			if :side w.map.sides:mut.get_mut line.side0
+				side.textureoffset += fixed.FRACUNIT
+	left(list<sim.Button>) []
+	buttons w.buttons.len
+	for i in 0..(buttons - 1)
+		button w.buttons.(i) or next
+		now sim.Button button.line button.place button.texture (button.timer - 1)
+		if now.timer > 0
+			left add now
+			next
+		line sim.line w now.line
+		set_picture w:mut line.side0 now.place now.texture
+		sim.sector_sound w:mut info.SFX_SWTCHN line.frontsector
+	w.buttons = left
+
+// The player stands on a floor that does something.
+fn:pub floor_effect w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>)
+	hands w.player.mo
+	mo sim.body w hands
+	if mo.z != (sim.floor_of w mo.sector)
+		ret
+	special sim.special_of w mo.sector
+	suit (sim.at w.player.powers sim.PW_IRONFEET) != 0
+	beat (math.bit_and w.leveltime 31) == 0
+	nobody mem.Id<sim.Mobj>
+	if special == 5 or special == 7
+		if !suit and beat
+			p_inter.damage w:mut acts hands nobody nobody (10 if special == 5 else 5)
+	elif special == 16 or special == 4
+		leaks !suit or (sim.random w:mut) < 5
+		if leaks and beat
+			p_inter.damage w:mut acts hands nobody nobody 20
+	elif special == 9
+		w.player.secretcount += 1
+		p_spec.set_special w:mut mo.sector 0
+	elif special == 11
+		w.player.cheats = sim.clear_bit w.player.cheats sim.CF_GODMODE
+		if beat
+			p_inter.damage w:mut acts hands nobody nobody 20
+		if w.player.health <= 10
+			w.exit = 1

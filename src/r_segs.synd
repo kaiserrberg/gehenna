@@ -1,0 +1,356 @@
+// Walls: what one stretch of a wall covers on the screen. Ported from r_segs.c,
+// Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/math
+use std/mem
+use src/fixed
+use src/level
+use src/video
+use src/r_data
+use src/r_state
+use src/r_view
+use src/r_draw
+use src/r_plane
+
+HEIGHTBITS:const 12
+HEIGHTUNIT:const 4096
+
+// The numbers that walk along a wall, column by column.
+struct Wall
+	x(int) 0
+	stopx(int) 0
+	markfloor(bool) false
+	markceiling(bool) false
+	isTextured(bool) false
+	midtexture(int) 0
+	toptexture(int) 0
+	bottomtexture(int) 0
+	isMasked(bool) false
+	maskedbase(int) 0
+	centerangle(int) 0
+	offset(int) 0
+	distance(int) 0
+	scale(int) 0
+	scalestep(int) 0
+	midtexturemid(int) 0
+	toptexturemid(int) 0
+	bottomtexturemid(int) 0
+	lightrow(int) 0
+	pixhigh(int) 0
+	pixhighstep(int) 0
+	pixlow(int) 0
+	pixlowstep(int) 0
+	topfrac(int) 0
+	topstep(int) 0
+	bottomfrac(int) 0
+	bottomstep(int) 0
+
+// Walls that run east-west are a little darker, those that run north-south a little lighter.
+fn shade x1(int) y1(int) x2(int) y2(int) -> int
+	if y1 == y2
+		ret -1
+	if x1 == x2
+		ret 1
+	ret 0
+
+fn texture_height art(r_data.Art):ref number(int) -> int
+	found art.textures.(number) or ret 0
+	ret found.height * fixed.FRACUNIT
+
+fn now art(r_data.Art):ref number(int) -> int
+	ret r_state.at art.texture_now number
+
+fn draw_column frame(r_state.Frame):ref screen(video.Screen):mut art(r_data.Art):ref texture(int) column(int) colormap(int) x(int) yl(int) yh(int) iscale(int) texturemid(int)
+	found art.textures.(texture) or ret
+	base found.base + (column.bit_and found.widthmask) * found.height
+	r_draw.wall_column screen:mut frame.view art.colormaps colormap x yl yh iscale texturemid art.texels base found.height
+
+fn seg_loop frame(r_state.Frame):mut screen(video.Screen):mut art(r_data.Art):ref wall(Wall):mut front(r_state.Front):ref
+	while wall.x < wall.stopx
+		x wall.x
+		ceiling r_state.at frame.ceilingclip x
+		floor r_state.at frame.floorclip x
+		yl (wall.topfrac + HEIGHTUNIT - 1).shift_right HEIGHTBITS
+		yl = yl max (ceiling + 1)
+		if wall.markceiling
+			top ceiling + 1
+			bottom (yl - 1) min (floor - 1)
+			if top <= bottom
+				r_plane.mark frame:mut front.ceilingplane x top bottom
+		yh wall.bottomfrac.shift_right HEIGHTBITS
+		yh = yh min (floor - 1)
+		if wall.markfloor
+			top (yh + 1) max (ceiling + 1)
+			bottom floor - 1
+			if top <= bottom
+				r_plane.mark frame:mut front.floorplane x top bottom
+		column 0
+		colormap 0
+		iscale 0
+		if wall.isTextured
+			angle (fixed.turn (wall.centerangle + (r_state.at frame.view.xtoviewangle x))).shift_right fixed.ANGLETOFINESHIFT
+			across wall.offset - (fixed.mul (fixed.tangent (angle.bit_and 4095)) wall.distance)
+			column = across.shift_right fixed.FRACBITS
+			colormap = frame.view.fixedcolormap
+			if colormap < 0
+				colormap = r_view.scale_light frame.view wall.lightrow wall.scale
+			iscale = 0xFFFFFFFF / (wall.scale max 1)
+		if wall.midtexture != 0
+			draw_column frame screen:mut art wall.midtexture column colormap x yl yh iscale wall.midtexturemid
+			r_state.put frame.ceilingclip:mut x frame.view.height
+			r_state.put frame.floorclip:mut x -1
+		else
+			if wall.toptexture != 0
+				mid wall.pixhigh.shift_right HEIGHTBITS
+				wall.pixhigh += wall.pixhighstep
+				mid = mid min (floor - 1)
+				if mid >= yl
+					draw_column frame screen:mut art wall.toptexture column colormap x yl mid iscale wall.toptexturemid
+					r_state.put frame.ceilingclip:mut x mid
+				else
+					r_state.put frame.ceilingclip:mut x (yl - 1)
+			elif wall.markceiling
+				r_state.put frame.ceilingclip:mut x (yl - 1)
+			if wall.bottomtexture != 0
+				mid (wall.pixlow + HEIGHTUNIT - 1).shift_right HEIGHTBITS
+				wall.pixlow += wall.pixlowstep
+				mid = mid max ((r_state.at frame.ceilingclip x) + 1)
+				if mid <= yh
+					draw_column frame screen:mut art wall.bottomtexture column colormap x mid yh iscale wall.bottomtexturemid
+					r_state.put frame.floorclip:mut x mid
+				else
+					r_state.put frame.floorclip:mut x (yh + 1)
+			elif wall.markfloor
+				r_state.put frame.floorclip:mut x (yh + 1)
+			if wall.isMasked
+				r_state.put frame.openings:mut (wall.maskedbase + x) column
+		wall.scale += wall.scalestep
+		wall.topfrac += wall.topstep
+		wall.bottomfrac += wall.bottomstep
+		wall.x += 1
+
+// Keeps a copy of a clip line for the sprites; returns the number that column x adds to.
+fn keep openings(list<int>):mut line(list<int>):ref start(int) stop(int) -> int
+	base openings.len - start
+	for x in start..stop
+		openings add (r_state.at line x)
+	ret base
+
+fn repeated openings(list<int>):mut value(int) start(int) stop(int) -> int
+	base openings.len - start
+	for _ in start..stop
+		openings add value
+	ret base
+
+// Draws the columns start..stop of the wall that the walk is looking at.
+fn:pub store frame(r_state.Frame):mut screen(video.Screen):mut map(level.Level):mut art(r_data.Art):ref front(r_state.Front):mut start(int) stop(int)
+	if frame.drawsegs.len >= r_state.MAXDRAWSEGS
+		ret
+	seg map.segs.(front.seg) or ret
+	side map.sides.(seg.sidedef) or ret
+	line map.lines.(seg.linedef) or ret
+	ahead map.sectors.(front.frontsector) or ret
+	flags line.flags
+	normalangle fixed.turn (seg.angle + fixed.ANG90)
+	offsetangle (fixed.turn ((fixed.wrap (normalangle - front.angle1)).abs)) min fixed.ANG90
+	distangle fixed.ANG90 - offsetangle
+	hypotenuse r_view.distance_to frame.view seg.x1 seg.y1
+	wall Wall
+	wall.distance = fixed.mul hypotenuse (fixed.sine (distangle.shift_right fixed.ANGLETOFINESHIFT))
+	wall.x = start
+	wall.stopx = stop + 1
+	wall.scale = r_view.scale_at frame.view (frame.view.angle + (r_state.at frame.view.xtoviewangle start)) normalangle wall.distance
+	ds r_state.DrawSeg front.seg start stop wall.scale wall.scale 0
+	if stop > start
+		ds.scale2 = r_view.scale_at frame.view (frame.view.angle + (r_state.at frame.view.xtoviewangle stop)) normalangle wall.distance
+		wall.scalestep = (ds.scale2 - wall.scale) / (stop - start)
+		ds.scalestep = wall.scalestep
+	viewz frame.view.z
+	worldtop ahead.ceilingheight - viewz
+	worldbottom ahead.floorheight - viewz
+	worldhigh 0
+	worldlow 0
+	isTwoSided front.backsector >= 0
+	if !isTwoSided
+		wall.midtexture = now art side.midtexture
+		// A wall with nothing behind it ends both the floor and the ceiling.
+		wall.markfloor = true
+		wall.markceiling = true
+		if (flags.bit_and level.ML_DONTPEGBOTTOM) != 0
+			wall.midtexturemid = ahead.floorheight + (texture_height art side.midtexture) - viewz
+		else
+			wall.midtexturemid = worldtop
+		wall.midtexturemid += side.rowoffset
+		ds.silhouette = r_state.SIL_BOTH
+		ds.hasTop = true
+		ds.topbase = repeated frame.openings:mut frame.view.height start stop
+		ds.hasBottom = true
+		ds.bottombase = repeated frame.openings:mut -1 start stop
+		ds.bsilheight = fixed.MAXINT
+		ds.tsilheight = fixed.MININT
+	else
+		behind map.sectors.(front.backsector) or ret
+		silhouette 0
+		if ahead.floorheight > behind.floorheight
+			silhouette = r_state.SIL_BOTTOM
+			ds.bsilheight = ahead.floorheight
+		elif behind.floorheight > viewz
+			silhouette = r_state.SIL_BOTTOM
+			ds.bsilheight = fixed.MAXINT
+		if ahead.ceilingheight < behind.ceilingheight
+			silhouette = silhouette.bit_or r_state.SIL_TOP
+			ds.tsilheight = ahead.ceilingheight
+		elif behind.ceilingheight < viewz
+			silhouette = silhouette.bit_or r_state.SIL_TOP
+			ds.tsilheight = fixed.MININT
+		if behind.ceilingheight <= ahead.floorheight
+			ds.hasBottom = true
+			ds.bottombase = repeated frame.openings:mut -1 start stop
+			ds.bsilheight = fixed.MAXINT
+			silhouette = silhouette.bit_or r_state.SIL_BOTTOM
+		if behind.floorheight >= ahead.ceilingheight
+			ds.hasTop = true
+			ds.topbase = repeated frame.openings:mut frame.view.height start stop
+			ds.tsilheight = fixed.MININT
+			silhouette = silhouette.bit_or r_state.SIL_TOP
+		ds.silhouette = silhouette
+		worldhigh = behind.ceilingheight - viewz
+		worldlow = behind.floorheight - viewz
+		// Between two open skies there is no upper wall.
+		if ahead.ceilingpic == art.skyflat and behind.ceilingpic == art.skyflat
+			worldtop = worldhigh
+		isClosed behind.ceilingheight <= ahead.floorheight or behind.floorheight >= ahead.ceilingheight
+		wall.markfloor = isClosed or worldlow != worldbottom or behind.floorpic != ahead.floorpic or behind.lightlevel != ahead.lightlevel
+		wall.markceiling = isClosed or worldhigh != worldtop or behind.ceilingpic != ahead.ceilingpic or behind.lightlevel != ahead.lightlevel
+		if worldhigh < worldtop
+			wall.toptexture = now art side.toptexture
+			if (flags.bit_and level.ML_DONTPEGTOP) != 0
+				wall.toptexturemid = worldtop
+			else
+				wall.toptexturemid = behind.ceilingheight + (texture_height art side.toptexture) - viewz
+		if worldlow > worldbottom
+			wall.bottomtexture = now art side.bottomtexture
+			if (flags.bit_and level.ML_DONTPEGBOTTOM) != 0
+				wall.bottomtexturemid = worldtop
+			else
+				wall.bottomtexturemid = worldlow
+		wall.toptexturemid += side.rowoffset
+		wall.bottomtexturemid += side.rowoffset
+		if side.midtexture != 0
+			wall.isMasked = true
+			wall.maskedbase = repeated frame.openings:mut r_state.DRAWN start stop
+			ds.isMasked = true
+			ds.maskedbase = wall.maskedbase
+	wall.isTextured = wall.midtexture != 0 or wall.toptexture != 0 or wall.bottomtexture != 0 or wall.isMasked
+	if wall.isTextured
+		across fixed.turn (normalangle - front.angle1)
+		if across > fixed.ANG180
+			across = fixed.turn (-across)
+		across = across min fixed.ANG90
+		wall.offset = fixed.mul hypotenuse (fixed.sine (across.shift_right fixed.ANGLETOFINESHIFT))
+		if (fixed.turn (normalangle - front.angle1)) < fixed.ANG180
+			wall.offset = -wall.offset
+		wall.offset += side.textureoffset + seg.offset
+		wall.centerangle = fixed.turn (fixed.ANG90 + frame.view.angle - normalangle)
+		wall.lightrow = r_view.light_row frame.view ahead.lightlevel (shade seg.x1 seg.y1 seg.x2 seg.y2)
+	// A floor above the eye or a ceiling below it cannot be seen.
+	if ahead.floorheight >= viewz
+		wall.markfloor = false
+	if ahead.ceilingheight <= viewz and ahead.ceilingpic != art.skyflat
+		wall.markceiling = false
+	worldtop = worldtop.shift_right 4
+	worldbottom = worldbottom.shift_right 4
+	middle frame.view.centeryfrac.shift_right 4
+	wall.topstep = -(fixed.mul wall.scalestep worldtop)
+	wall.topfrac = middle - (fixed.mul worldtop wall.scale)
+	wall.bottomstep = -(fixed.mul wall.scalestep worldbottom)
+	wall.bottomfrac = middle - (fixed.mul worldbottom wall.scale)
+	if isTwoSided
+		worldhigh = worldhigh.shift_right 4
+		worldlow = worldlow.shift_right 4
+		if worldhigh < worldtop
+			wall.pixhigh = middle - (fixed.mul worldhigh wall.scale)
+			wall.pixhighstep = -(fixed.mul wall.scalestep worldhigh)
+		if worldlow > worldbottom
+			wall.pixlow = middle - (fixed.mul worldlow wall.scale)
+			wall.pixlowstep = -(fixed.mul wall.scalestep worldlow)
+	if wall.markceiling and front.ceilingplane >= 0
+		front.ceilingplane = r_plane.claim frame:mut front.ceilingplane start stop
+	else
+		wall.markceiling = false
+	if wall.markfloor and front.floorplane >= 0
+		front.floorplane = r_plane.claim frame:mut front.floorplane start stop
+	else
+		wall.markfloor = false
+	seg_loop frame:mut screen:mut art wall:mut front
+	// What the sprites behind this wall need to know.
+	if (ds.silhouette.bit_and r_state.SIL_TOP) != 0 or wall.isMasked
+		if !ds.hasTop
+			ds.hasTop = true
+			ds.topbase = keep frame.openings:mut frame.ceilingclip start stop
+	if (ds.silhouette.bit_and r_state.SIL_BOTTOM) != 0 or wall.isMasked
+		if !ds.hasBottom
+			ds.hasBottom = true
+			ds.bottombase = keep frame.openings:mut frame.floorclip start stop
+	if wall.isMasked and (ds.silhouette.bit_and r_state.SIL_TOP) == 0
+		ds.silhouette = ds.silhouette.bit_or r_state.SIL_TOP
+		ds.tsilheight = fixed.MININT
+	if wall.isMasked and (ds.silhouette.bit_and r_state.SIL_BOTTOM) == 0
+		ds.silhouette = ds.silhouette.bit_or r_state.SIL_BOTTOM
+		ds.bsilheight = fixed.MAXINT
+	flags_seen seg.linedef
+	frame.drawsegs add ds:own
+	if :seen map.lines:mut.get_mut flags_seen
+		seen.flags = seen.flags.bit_or level.ML_MAPPED
+
+// The middle texture of a two-sided wall, in the columns x1..x2: it is drawn after what is behind it.
+fn:pub draw_masked frame(r_state.Frame):mut screen(video.Screen):mut map(level.Level):ref art(r_data.Art):ref number(int) x1(int) x2(int)
+	ds frame.drawsegs.(number) or ret
+	seg map.segs.(ds.seg) or ret
+	side map.sides.(seg.sidedef) or ret
+	line map.lines.(seg.linedef) or ret
+	ahead map.sectors.(seg.frontsector) or ret
+	behind map.sectors.(seg.backsector) or ret
+	texture now art side.midtexture
+	found art.textures.(texture) or ret
+	row r_view.light_row frame.view ahead.lightlevel (shade seg.x1 seg.y1 seg.x2 seg.y2)
+	scalestep ds.scalestep
+	scale ds.scale1 + (x1 - ds.x1) * scalestep
+	topbase ds.topbase
+	bottombase ds.bottombase
+	maskedbase ds.maskedbase
+	// The picture hangs from the lower ceiling or stands on the higher floor.
+	texturemid 0
+	if (line.flags.bit_and level.ML_DONTPEGBOTTOM) != 0
+		texturemid = (ahead.floorheight max behind.floorheight) + found.height * fixed.FRACUNIT - frame.view.z
+	else
+		texturemid = (ahead.ceilingheight min behind.ceilingheight) - frame.view.z
+	texturemid += side.rowoffset
+	for x in x1..x2
+		column r_state.at frame.openings (maskedbase + x)
+		if column != r_state.DRAWN and scale > 0
+			colormap frame.view.fixedcolormap
+			if colormap < 0
+				colormap = r_view.scale_light frame.view row scale
+			topscreen frame.view.centeryfrac - (fixed.mul texturemid scale)
+			iscale 0xFFFFFFFF / scale
+			floorline r_state.at frame.openings (bottombase + x)
+			ceilingline r_state.at frame.openings (topbase + x)
+			base found.base + (column.bit_and found.widthmask) * found.height
+			// Every run of drawn pixels is one post.
+			y 0
+			while y < found.height
+				if (art.opaque.get (base + y) or 0) == 0
+					y += 1
+					next
+				first y
+				while y < found.height and (art.opaque.get (base + y) or 0) != 0
+					y += 1
+				top topscreen + scale * first
+				yl (top + 65535).shift_right 16
+				yh (top + scale * (y - first) - 1).shift_right 16
+				yh = yh min (floorline - 1)
+				yl = yl max (ceilingline + 1)
+				if yl <= yh
+					r_draw.run_column screen:mut frame.view art.colormaps colormap x yl yh iscale (texturemid - first * 65536) art.texels (base + first) (y - first)
+			r_state.put frame.openings:mut (maskedbase + x) r_state.DRAWN
+		scale += scalestep

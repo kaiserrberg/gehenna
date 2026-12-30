@@ -1,0 +1,145 @@
+// The data file of the game: a list of named pieces ("lumps"). Ported from w_wad.c,
+// Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0). The whole file stays in memory.
+use std/io
+use std/math
+use std/mem
+
+struct:pub Lump
+	name(str):pub
+	pos(int):pub
+	size(int):pub
+
+struct:pub Wad
+	bytes(buf<u8>):pub
+	lumps(list<Lump>):pub
+	numbers(map<str, int>):pub
+
+// A name in the file is at most 8 bytes and ends at a zero; the case does not matter.
+fn:pub name_at bytes(buf<u8>):ref at(int) -> str
+	text(buf<u8>) buf<u8>
+	for i in 0..7
+		byte bytes.get (at + i) or 0
+		if byte == 0
+			break
+		text.add byte
+	found text.to_text:safe or ""
+	ret found.upper
+
+fn:pub i16_at bytes(buf<u8>):ref at(int) -> int
+	value bytes.read<i16> at or 0
+	ret value.to_int
+
+fn:pub u16_at bytes(buf<u8>):ref at(int) -> int
+	value bytes.read<u16> at or 0
+	ret value.to_int
+
+fn:pub i32_at bytes(buf<u8>):ref at(int) -> int
+	value bytes.read<i32> at or 0
+	ret value.to_int
+
+fn:pub u8_at bytes(buf<u8>):ref at(int) -> int
+	value bytes.get at or 0
+	ret value.to_int
+
+fn:pub:safe parse bytes(buf<u8>):own -> Wad
+	if bytes.len < 12
+		fail Error "wad" "the file is shorter than the header of a WAD"
+	kind name_at bytes 0
+	if !(kind.starts "IWAD") and !(kind.starts "PWAD")
+		fail Error "wad" "the file is not a WAD"
+	count i32_at bytes 4
+	table i32_at bytes 8
+	if count < 0 or table < 0 or table + count * 16 > bytes.len
+		fail Error "wad" "the directory of the WAD points outside of the file"
+	lumps(list<Lump>) []
+	numbers(map<str, int>)
+	for i in 0..(count - 1)
+		at table + i * 16
+		pos i32_at bytes at
+		size i32_at bytes (at + 4)
+		name name_at bytes (at + 8)
+		if pos < 0 or size < 0 or pos + size > bytes.len
+			fail Error "wad" "the lump {name} points outside of the file"
+		// A later lump of the same name takes the place of an earlier one.
+		numbers.(name clone) = i
+		lumps add (Lump name:own pos size)
+	ret Wad bytes:own lumps:own numbers:own
+
+fn:pub:safe open path(str):ref -> Wad
+	file io.open:pass path
+	bytes file:mut.read_all:pass
+	ret parse:pass bytes:own
+
+// The number of the lump, or -1.
+fn:pub find wad(Wad):ref wanted(str):ref -> int
+	key wanted.upper
+	ret wad.numbers.(key) or -1
+
+fn:pub:safe need wad(Wad):ref wanted(str):ref -> int
+	number find wad wanted
+	if number < 0
+		fail Error "wad" "there is no lump {wanted} in the WAD"
+	ret number
+
+fn:pub lump_count wad(Wad):ref -> int
+	ret wad.lumps.len
+
+// Where the lump begins in `wad.bytes`, or -1.
+fn:pub lump_start wad(Wad):ref lump(int) -> int
+	found wad.lumps.(lump) or ret -1
+	ret found.pos
+
+fn:pub lump_size wad(Wad):ref lump(int) -> int
+	found wad.lumps.(lump) or ret 0
+	ret found.size
+
+fn:pub lump_name wad(Wad):ref lump(int) -> str
+	found wad.lumps.(lump) or ret ""
+	ret found.name clone
+
+// A copy of the lump.
+fn:pub data wad(Wad):ref lump(int) -> buf<u8>
+	found wad.lumps.(lump) or ret (buf<u8>)
+	ret wad.bytes.slice found.pos found.size or (buf<u8>)
+
+// A WAD in memory for the tests: the header, the lumps one after another, the directory.
+fn:pub pack names(list<str>):ref contents(list<buf<u8>>):ref -> buf<u8>
+	body(buf<u8>) buf<u8>
+	table(buf<u8>) buf<u8>
+	for i, content in contents
+		put_i32 table:mut (12 + body.len)
+		put_i32 table:mut content.len
+		word names.(i) or ""
+		letters word.to_buf
+		letters.resize 8 0
+		table.add letters
+		body.add content
+	whole(buf<u8>) ("IWAD").to_buf
+	put_i32 whole:mut contents.len
+	put_i32 whole:mut (12 + body.len)
+	whole.add body
+	whole.add table
+	ret whole
+
+fn:pub put_i32 to(buf<u8>):mut value(int)
+	left value
+	for _ in 1..4
+		to.add (((left % 256 + 256) % 256).to_u8:safe or 0)
+		left = left.shift_right 8
+
+test "lumps are found by name, the later one wins"
+	names ["PLAYPAL", "THING", "THING"]
+	contents [("abc").to_buf, ("first").to_buf, ("second").to_buf]
+	wad parse:safe (pack names contents) or (Wad (buf<u8>) [] [])
+	assert (lump_count wad) == 3
+	assert (find wad "thing") == 2
+	assert (lump_size wad 2) == 6
+	assert (data wad 2) == ("second").to_buf
+	assert (find wad "NOTHING") == -1
+
+test "a broken file is an error, not a crash"
+	assert !(parse:safe (("hello, world").to_buf)).is_ok
+	broken(buf<u8>) ("IWAD").to_buf
+	put_i32 broken:mut 5
+	put_i32 broken:mut 100
+	assert !(parse:safe broken:own).is_ok

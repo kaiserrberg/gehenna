@@ -1,0 +1,25 @@
+// The frame of the game: 320×200 indices into a palette of 256 colors, stretched over the window.
+use std/gpu
+
+WIDTH:const:pub 320
+HEIGHT:const:pub 200
+
+// Turns indices into the four bytes of every point; `colors` is the same memory for every frame.
+fn:pub rgba indices(buf<u8>):ref palette(buf<u8>):ref colors(buf<u8>):mut
+	for i in 0..(WIDTH * HEIGHT - 1)
+		from (indices.get i or 0).to_int * 3
+		to i * 4
+		colors.set_at:safe to (palette.get from or 0) or ret
+		colors.set_at:safe (to + 1) (palette.get (from + 1) or 0) or ret
+		colors.set_at:safe (to + 2) (palette.get (from + 2) or 0) or ret
+
+// The picture of one tic as the card holds it; none when the card would not take it.
+fn:pub upload indices(buf<u8>):ref palette(buf<u8>):ref colors(buf<u8>):mut -> option<gpu.Texture>
+	rgba indices palette colors:mut
+	made gpu.texture:safe WIDTH HEIGHT colors smooth false
+		on_fail _
+			ret none
+	ret some made
+
+fn:pub stretch picture(gpu.Texture):ref area(vec2)
+	gpu.draw_sprite picture (vec2 0.0 0.0) size area

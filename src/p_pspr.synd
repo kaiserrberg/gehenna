@@ -1,0 +1,366 @@
+// The weapon in the player's hands: raising, lowering, firing, and the noise it makes.
+// Ported from p_pspr.c and p_enemy.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/mem
+use std/math
+use src/fixed
+use src/level
+use src/info
+use src/sim
+use src/p_maputl
+use src/p_mobj
+use src/p_map
+use src/p_move
+use src/p_switch
+
+WEAPONTOP:const 2097152
+WEAPONBOTTOM:const 8388608
+LOWER_SPEED:const 393216
+BFG_CELLS:const 40
+// A small step of an angle, the spread of an aimed shot.
+NUDGE:const 67108864
+SPREAD:const 262144
+
+fn gun w(sim.World):ref -> sim.Psp
+	if :found w.player.psp.(0)
+		ret found clone
+	ret sim.Psp
+
+fn keep_gun w(sim.World):mut psp(sim.Psp)
+	if :slot w.player.psp:mut.get_mut 0
+		slot = psp
+
+fn has w(sim.World):ref weapon(int) -> bool
+	ret (sim.at w.player.weaponowned weapon) != 0
+
+fn rounds w(sim.World):ref ammo(int) -> int
+	ret sim.at w.player.ammo ammo
+
+// The noise of the player spreads through open lines; a sound-blocking line stops the second time.
+fn flood w(sim.World):mut sector(int) blocks(int) noise(mem.Id<sim.Mobj>)
+	if (sim.at w.sectormarks sector) == w.validcount
+		if :seen w.map.sectors.(sector)
+			if seen.soundtraversed <= blocks + 1
+				ret
+	sim.put w.sectormarks:mut sector w.validcount
+	if :found w.map.sectors:mut.get_mut sector
+		found.soundtraversed = blocks + 1
+	if :slot w.soundtargets:mut.get_mut sector
+		slot = noise
+	own w.map.sectors.(sector) or ret
+	lines own.lines clone
+	for number in lines
+		line sim.line w number
+		if (math.bit_and line.flags level.ML_TWOSIDED) == 0
+			next
+		if (p_maputl.opening w line).range <= 0
+			next
+		other line.backsector if line.frontsector == sector else line.frontsector
+		if (math.bit_and line.flags level.ML_SOUNDBLOCK) != 0
+			if blocks == 0
+				flood w:mut other 1 noise
+		else
+			flood w:mut other blocks noise
+
+fn:pub noise_alert w(sim.World):mut noise(mem.Id<sim.Mobj>) emitter(mem.Id<sim.Mobj>)
+	w.validcount += 1
+	flood w:mut (sim.body w emitter).sector 0 noise
+
+// Starts raising the weapon that is waiting.
+fn:pub bring_up_weapon w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>)
+	if w.player.pendingweapon == sim.WP_NOCHANGE
+		w.player.pendingweapon = w.player.readyweapon
+	pending w.player.pendingweapon
+	if pending == sim.WP_CHAINSAW
+		hands w.player.mo
+		sim.sound w:mut info.SFX_SAWUP hands
+	state (sim.weapon_info pending).up
+	w.player.pendingweapon = sim.WP_NOCHANGE
+	psp gun w
+	psp.sy = WEAPONBOTTOM
+	keep_gun w:mut psp
+	p_mobj.set_psprite w:mut acts 0 state
+
+fn:pub setup_psprites w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>)
+	w.player.psp = [sim.Psp, sim.Psp]
+	w.player.pendingweapon = w.player.readyweapon
+	bring_up_weapon w:mut acts
+
+// False when the weapon has run dry; another one is picked then.
+fn check_ammo w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) -> bool
+	weapon w.player.readyweapon
+	ammo (sim.weapon_info weapon).ammo
+	count 1
+	if weapon == sim.WP_BFG
+		count = BFG_CELLS
+	elif weapon == sim.WP_SUPERSHOTGUN
+		count = 2
+	if ammo == sim.AM_NOAMMO or (rounds w ammo) >= count
+		ret true
+	choice sim.WP_FIST
+	if (has w sim.WP_PLASMA) and (rounds w sim.AM_CELL) != 0
+		choice = sim.WP_PLASMA
+	elif w.commercial and (has w sim.WP_SUPERSHOTGUN) and (rounds w sim.AM_SHELL) > 2
+		choice = sim.WP_SUPERSHOTGUN
+	elif (has w sim.WP_CHAINGUN) and (rounds w sim.AM_CLIP) != 0
+		choice = sim.WP_CHAINGUN
+	elif (has w sim.WP_SHOTGUN) and (rounds w sim.AM_SHELL) != 0
+		choice = sim.WP_SHOTGUN
+	elif (rounds w sim.AM_CLIP) != 0
+		choice = sim.WP_PISTOL
+	elif has w sim.WP_CHAINSAW
+		choice = sim.WP_CHAINSAW
+	elif (has w sim.WP_MISSILE) and (rounds w sim.AM_MISL) != 0
+		choice = sim.WP_MISSILE
+	elif (has w sim.WP_BFG) and (rounds w sim.AM_CELL) > BFG_CELLS
+		choice = sim.WP_BFG
+	w.player.pendingweapon = choice
+	p_mobj.set_psprite w:mut acts 0 (sim.weapon_info weapon).down
+	ret false
+
+fn fire_weapon w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>)
+	if !(check_ammo w:mut acts)
+		ret
+	hands w.player.mo
+	_ p_mobj.set_state w:mut acts hands info.S_PLAY_ATK1
+	p_mobj.set_psprite w:mut acts 0 (sim.weapon_info w.player.readyweapon).attack
+	noise_alert w:mut hands hands
+
+fn weapon_ready w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>)
+	hands w.player.mo
+	state (sim.get w hands).state
+	if state == info.S_PLAY_ATK1 or state == info.S_PLAY_ATK2
+		_ p_mobj.set_state w:mut acts hands info.S_PLAY
+	if w.player.readyweapon == sim.WP_CHAINSAW and (gun w).state == info.S_SAW
+		sim.sound w:mut info.SFX_SAWIDL hands
+	if w.player.pendingweapon != sim.WP_NOCHANGE or w.player.health == 0
+		p_mobj.set_psprite w:mut acts 0 (sim.weapon_info w.player.readyweapon).down
+		ret
+	if (math.bit_and w.player.cmd.buttons sim.BT_ATTACK) != 0
+		heavy w.player.readyweapon == sim.WP_MISSILE or w.player.readyweapon == sim.WP_BFG
+		if !w.player.attackdown or !heavy
+			w.player.attackdown = true
+			fire_weapon w:mut acts
+			ret
+	else
+		w.player.attackdown = false
+	// The weapon sways with the step.
+	angle math.bit_and (128 * w.leveltime) fixed.FINEMASK
+	psp gun w
+	psp.sx = fixed.FRACUNIT + (fixed.mul w.player.bob (fixed.cosine angle))
+	half math.bit_and angle 4095
+	psp.sy = WEAPONTOP + (fixed.mul w.player.bob (fixed.sine half))
+	keep_gun w:mut psp
+
+fn refire w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>)
+	held (math.bit_and w.player.cmd.buttons sim.BT_ATTACK) != 0
+	if held and w.player.pendingweapon == sim.WP_NOCHANGE and w.player.health != 0
+		w.player.refire += 1
+		fire_weapon w:mut acts
+	else
+		w.player.refire = 0
+		_ check_ammo w:mut acts
+
+fn lower w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>)
+	psp gun w
+	psp.sy += LOWER_SPEED
+	keep_gun w:mut psp
+	if psp.sy < WEAPONBOTTOM
+		ret
+	if w.player.state == sim.PST_DEAD
+		psp.sy = WEAPONBOTTOM
+		keep_gun w:mut psp
+		ret
+	if w.player.health == 0
+		p_mobj.set_psprite w:mut acts 0 info.S_NULL
+		ret
+	w.player.readyweapon = w.player.pendingweapon
+	bring_up_weapon w:mut acts
+
+fn raise w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>)
+	psp gun w
+	psp.sy -= LOWER_SPEED
+	if psp.sy > WEAPONTOP
+		keep_gun w:mut psp
+		ret
+	psp.sy = WEAPONTOP
+	keep_gun w:mut psp
+	p_mobj.set_psprite w:mut acts 0 (sim.weapon_info w.player.readyweapon).ready
+
+// The angle from one object to another.
+fn towards w(sim.World):ref from(mem.Id<sim.Mobj>) to(mem.Id<sim.Mobj>) -> int
+	a sim.body w from
+	b sim.body w to
+	ret fixed.point_angle (b.x - a.x) (b.y - a.y)
+
+fn scattered w(sim.World):mut spread(int) -> int
+	hands w.player.mo
+	angle (sim.body w hands).angle
+	ret fixed.turn (angle + (sim.spread w:mut) * spread)
+
+fn hit w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) angle(int) range(int) slope(int) power(int)
+	hands w.player.mo
+	p_map.shoot w:mut acts hands angle range slope power
+	p_switch.act_on_crossed w:mut acts
+
+fn punch w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>)
+	power ((sim.random w:mut) % 10 + 1) * 2
+	if (sim.at w.player.powers sim.PW_STRENGTH) != 0
+		power *= 10
+	hands w.player.mo
+	angle scattered w:mut SPREAD
+	found p_map.aim w:mut hands angle sim.MELEERANGE
+	hit w:mut acts angle sim.MELEERANGE found.slope power
+	if sim.alive w found.target
+		sim.sound w:mut info.SFX_PUNCH hands
+		facing towards w hands found.target
+		mo sim.get w hands
+		mo.angle = facing
+		sim.save w:mut hands mo
+
+fn saw w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>)
+	power ((sim.random w:mut) % 10 + 1) * 2
+	hands w.player.mo
+	angle scattered w:mut SPREAD
+	reach sim.MELEERANGE + 1
+	found p_map.aim w:mut hands angle reach
+	hit w:mut acts angle reach found.slope power
+	if !(sim.alive w found.target)
+		sim.sound w:mut info.SFX_SAWFUL hands
+		ret
+	sim.sound w:mut info.SFX_SAWHIT hands
+	// The saw pulls the view onto what it cuts.
+	aim_at towards w hands found.target
+	mo sim.get w hands
+	delta fixed.turn (aim_at - mo.angle)
+	step fixed.ANG90 / 20
+	near fixed.ANG90 / 21
+	if delta > fixed.ANG180
+		if delta < 4294967296 - step
+			mo.angle = fixed.turn (aim_at + near)
+		else
+			mo.angle = fixed.turn (mo.angle - step)
+	else
+		if delta > step
+			mo.angle = fixed.turn (aim_at - near)
+		else
+			mo.angle = fixed.turn (mo.angle + step)
+	mo.flags = sim.set_bit mo.flags info.MF_JUSTATTACKED
+	sim.save w:mut hands mo
+
+fn spend w(sim.World):mut amount(int)
+	ammo (sim.weapon_info w.player.readyweapon).ammo
+	left (sim.at w.player.ammo ammo) - amount
+	sim.put w.player.ammo:mut ammo left
+
+fn flash w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) offset(int)
+	state (sim.weapon_info w.player.readyweapon).flash + offset
+	p_mobj.set_psprite w:mut acts 1 state
+
+fn attack_pose w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>)
+	hands w.player.mo
+	_ p_mobj.set_state w:mut acts hands info.S_PLAY_ATK2
+
+// The climb a bullet takes: at whoever is roughly ahead.
+fn bullet_slope w(sim.World):mut -> int
+	hands w.player.mo
+	angle (sim.body w hands).angle
+	range 16 * 64 * fixed.FRACUNIT
+	found p_map.aim w:mut hands angle range
+	if !(sim.alive w found.target)
+		found = p_map.aim w:mut hands (fixed.turn (angle + NUDGE)) range
+	if !(sim.alive w found.target)
+		found = p_map.aim w:mut hands (fixed.turn (angle - NUDGE)) range
+	ret found.slope
+
+fn gun_shot w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) accurate(bool) slope(int)
+	power 5 * ((sim.random w:mut) % 3 + 1)
+	hands w.player.mo
+	angle (sim.body w hands).angle
+	if !accurate
+		angle = scattered w:mut SPREAD
+	hit w:mut acts angle sim.MISSILERANGE slope power
+
+fn fire_bullets w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) sfx(int) pellets(int) accurate(bool) offset(int)
+	hands w.player.mo
+	sim.sound w:mut sfx hands
+	attack_pose w:mut acts
+	spend w:mut 1
+	flash w:mut acts offset
+	slope bullet_slope w:mut
+	for _ in 1..pellets
+		gun_shot w:mut acts accurate slope
+
+fn fire_super w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>)
+	hands w.player.mo
+	sim.sound w:mut info.SFX_DSHTGN hands
+	attack_pose w:mut acts
+	spend w:mut 2
+	flash w:mut acts 0
+	slope bullet_slope w:mut
+	for _ in 1..20
+		power 5 * ((sim.random w:mut) % 3 + 1)
+		angle scattered w:mut (SPREAD * 2)
+		climb slope + (sim.spread w:mut) * 32
+		hit w:mut acts angle sim.MISSILERANGE climb power
+
+// Everything a picture of the weapon can do when its state begins.
+fn:pub weapon_action w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) action(int)
+	hands w.player.mo
+	if action == info.A_WeaponReady
+		weapon_ready w:mut acts
+	elif action == info.A_Lower
+		lower w:mut acts
+	elif action == info.A_Raise
+		raise w:mut acts
+	elif action == info.A_ReFire
+		refire w:mut acts
+	elif action == info.A_CheckReload
+		_ check_ammo w:mut acts
+	elif action == info.A_Light0
+		w.player.extralight = 0
+	elif action == info.A_Light1
+		w.player.extralight = 1
+	elif action == info.A_Light2
+		w.player.extralight = 2
+	elif action == info.A_Punch
+		punch w:mut acts
+	elif action == info.A_Saw
+		saw w:mut acts
+	elif action == info.A_FirePistol
+		fire_bullets w:mut acts info.SFX_PISTOL 1 (w.player.refire == 0) 0
+	elif action == info.A_FireShotgun
+		fire_bullets w:mut acts info.SFX_SHOTGN 7 false 0
+	elif action == info.A_FireShotgun2
+		fire_super w:mut acts
+	elif action == info.A_FireCGun
+		sim.sound w:mut info.SFX_PISTOL hands
+		ammo (sim.weapon_info w.player.readyweapon).ammo
+		if (rounds w ammo) == 0
+			ret
+		attack_pose w:mut acts
+		spend w:mut 1
+		flash w:mut acts ((gun w).state - info.S_CHAIN1)
+		slope bullet_slope w:mut
+		gun_shot w:mut acts (w.player.refire == 0) slope
+	elif action == info.A_GunFlash
+		attack_pose w:mut acts
+		flash w:mut acts 0
+	elif action == info.A_FireMissile
+		spend w:mut 1
+		p_move.spawn_player_missile w:mut acts info.MT_ROCKET
+	elif action == info.A_FireBFG
+		spend w:mut BFG_CELLS
+		p_move.spawn_player_missile w:mut acts info.MT_BFG
+	elif action == info.A_FirePlasma
+		spend w:mut 1
+		flash w:mut acts (math.bit_and (sim.random w:mut) 1)
+		p_move.spawn_player_missile w:mut acts info.MT_PLASMA
+	elif action == info.A_BFGsound
+		sim.sound w:mut info.SFX_BFG hands
+	elif action == info.A_OpenShotgun2
+		sim.sound w:mut info.SFX_DBOPN hands
+	elif action == info.A_LoadShotgun2
+		sim.sound w:mut info.SFX_DBLOAD hands
+	elif action == info.A_CloseShotgun2
+		sim.sound w:mut info.SFX_DBCLS hands
+		refire w:mut acts

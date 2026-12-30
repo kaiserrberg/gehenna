@@ -1,0 +1,51 @@
+// One tic of the game, and the one function that runs the actions of states.
+// Ported from p_tick.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/mem
+use src/sim
+use src/p_spec
+use src/p_switch
+use src/p_move
+use src/p_user
+use src/p_pspr
+use src/p_enemy
+
+// Runs the action of a state: `place` is the picture of the weapon it belongs to, or -1 for an object.
+fn:pub act w(sim.World):mut id(mem.Id<sim.Mobj>) action(int) place(int)
+	if place >= 0
+		p_pspr.weapon_action w:mut act action
+	else
+		p_enemy.mobj_action w:mut act id action
+
+// Objects and movers that are gone leave the line.
+fn drop_dead w(sim.World):mut
+	kept(list<sim.Thinker>) []
+	for thinker in w.thinkers
+		keeps false
+		if thinker.ismover
+			keeps = w.movers has thinker.mover
+		else
+			keeps = sim.alive w thinker.mobj
+		if keeps
+			kept add thinker
+	w.thinkers = kept
+
+// Moves the world one thirty-fifth of a second on. The caller has put the wishes of the player
+// into `w.player.cmd`; sounds that started are in `w.sounds`.
+fn:pub tick w(sim.World):mut
+	w.player.messagetics = (w.player.messagetics - 1) max 0
+	p_user.think_player w:mut act
+	i 0
+	// What is made during the tic gets its turn in the same tic.
+	while i < w.thinkers.len
+		now sim.Thinker
+		if :found w.thinkers.(i)
+			now = found clone
+		i += 1
+		if now.ismover
+			if w.movers has now.mover
+				p_spec.think_mover w:mut act now.mover
+		elif sim.alive w now.mobj
+			p_move.think_mobj w:mut act now.mobj
+	drop_dead w:mut
+	p_switch.update w:mut
+	w.leveltime += 1

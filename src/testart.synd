@@ -1,0 +1,194 @@
+// Pictures of the test map, all drawn here with boxes and rings: two machines, a canister, a box of
+// rounds, puffs, sparks and the hands of the player. Not a part of the original engine.
+use std/math
+
+WIDE:const 40
+TALL:const 56
+
+fn box pixels(list<int>):mut width(int) x0(int) y0(int) x1(int) y1(int) color(int)
+	for y in y0..y1
+		for x in x0..x1
+			i y * width + x
+			if x >= 0 and x < width and i >= 0 and i < pixels.len
+				pixels.(i) = color
+
+// A disc, or only its rim when `inner` is above zero.
+fn disc pixels(list<int>):mut width(int) cx(int) cy(int) radius(int) inner(int) color(int)
+	for y in (cy - radius)..(cy + radius)
+		for x in (cx - radius)..(cx + radius)
+			away (x - cx) * (x - cx) + (y - cy) * (y - cy)
+			i y * width + x
+			if away <= radius * radius and away >= inner * inner and x >= 0 and x < width and i >= 0 and i < pixels.len
+				pixels.(i) = color
+
+// Presses a standing figure down towards its feet; `squash` 0 stands, 6 lies.
+fn fallen pixels(list<int>):ref squash(int) -> list<int>
+	out [-1] repeat (WIDE * TALL)
+	for y in 0..(TALL - 1)
+		low (TALL - 1 - y) * (8 - squash) / 8
+		to TALL - 1 - low
+		for x in 0..(WIDE - 1)
+			color pixels.(y * WIDE + x) or -1
+			if color >= 0
+				i to * WIDE + x
+				if i >= 0 and i < out.len
+					out.(i) = color
+	ret out
+
+// A lamp on two legs. `step` moves a leg, `raised` lifts the arm that throws.
+fn walker shell(int) lamp(int) step(int) raised(bool) squash(int) -> list<int>
+	pixels [-1] repeat (WIDE * TALL)
+	dark shell - 5
+	disc pixels:mut WIDE 20 12 10 0 shell
+	disc pixels:mut WIDE 20 12 5 0 lamp
+	box pixels:mut WIDE 17 22 23 26 dark
+	box pixels:mut WIDE 11 27 29 39 shell
+	box pixels:mut WIDE 14 30 26 33 dark
+	box pixels:mut WIDE 5 28 10 38 dark
+	if raised
+		box pixels:mut WIDE 30 14 34 29 dark
+		disc pixels:mut WIDE 32 11 5 0 lamp
+	else
+		box pixels:mut WIDE 30 28 35 38 dark
+	box pixels:mut WIDE 13 40 17 (55 - (4 if step == 1 else 0)) dark
+	box pixels:mut WIDE 23 40 27 (55 - (4 if step == 2 else 0)) dark
+	ret fallen pixels squash
+
+// A squat guard with a visor and a short barrel.
+fn guard shell(int) lamp(int) step(int) raised(bool) squash(int) -> list<int>
+	pixels [-1] repeat (WIDE * TALL)
+	dark shell - 5
+	box pixels:mut WIDE 11 8 29 22 shell
+	box pixels:mut WIDE 13 13 27 16 lamp
+	box pixels:mut WIDE 8 24 32 40 shell
+	box pixels:mut WIDE 12 27 28 30 dark
+	box pixels:mut WIDE 2 26 7 36 dark
+	if raised
+		box pixels:mut WIDE 27 30 37 34 1
+		disc pixels:mut WIDE 33 32 5 0 (9 * 16 + 14)
+	else
+		box pixels:mut WIDE 33 26 38 40 dark
+	box pixels:mut WIDE 11 41 18 (55 - (4 if step == 1 else 0)) dark
+	box pixels:mut WIDE 22 41 29 (55 - (4 if step == 2 else 0)) dark
+	ret fallen pixels squash
+
+// The picture of one frame letter: walking, then attacking, pain, and falling.
+fn:pub creature isGuard(bool) frame(int) -> list<int>
+	attacks 2 if isGuard else 3
+	step 0
+	raised false
+	squash 0
+	lamp 9 * 16 + 14
+	shell 5 * 16 + 11
+	if isGuard
+		shell = 2 * 16 + 12
+		lamp = 13 * 16 + 14
+	if frame < 4
+		step = 1 if frame == 0 else (2 if frame == 2 else 0)
+	elif frame < 4 + attacks
+		raised = true
+	elif frame == 4 + attacks
+		lamp = 12 * 16 + 15
+		step = 1
+	else
+		squash = (frame - 4 - attacks) min 6
+		lamp = 10 * 16 + 6
+	if isGuard
+		ret guard shell lamp step raised squash
+	ret walker shell lamp step raised squash
+
+// A ball of light 16×16: two frames of flight, then three of bursting.
+fn:pub orb frame(int) -> list<int>
+	pixels [-1] repeat 256
+	if frame < 2
+		disc pixels:mut 16 8 8 (6 + frame) 0 (8 * 16 + 9)
+		disc pixels:mut 16 8 8 (3 + frame) 0 (9 * 16 + 15)
+	else
+		disc pixels:mut 16 8 8 ((2 + frame * 2) min 7) (frame * 2 - 3) (8 * 16 + 14 - frame * 2)
+	ret pixels
+
+// A canister 24×32 with two bands.
+fn:pub canister glow(int) -> list<int>
+	pixels [-1] repeat (24 * 32)
+	box pixels:mut 24 3 3 20 31 (4 * 16 + 9)
+	box pixels:mut 24 3 9 20 12 (9 * 16 + 10)
+	box pixels:mut 24 3 23 20 26 (9 * 16 + 10)
+	box pixels:mut 24 6 0 17 3 (14 * 16 + 9)
+	box pixels:mut 24 9 15 14 20 (11 * 16 + 8 + glow * 5)
+	ret pixels
+
+fn:pub blast frame(int) -> list<int>
+	pixels [-1] repeat (48 * 48)
+	disc pixels:mut 48 24 30 ((8 + frame * 4) min 23) ((frame * 4 - 6) max 0) (8 * 16 + 15 - frame)
+	disc pixels:mut 48 24 30 ((12 - frame * 2) max 0) 0 (9 * 16 + 15)
+	ret pixels
+
+fn:pub rounds -> list<int>
+	pixels [-1] repeat (16 * 10)
+	box pixels:mut 16 0 4 15 9 (2 * 16 + 9)
+	for i in 0..4
+		box pixels:mut 16 (1 + i * 3) 0 (2 + i * 3) 4 (9 * 16 + 13)
+	ret pixels
+
+// A small cloud or spray 12×12 that thins out.
+fn:pub speck color(int) frame(int) -> list<int>
+	pixels [-1] repeat 144
+	disc pixels:mut 12 6 6 (5 - frame) ((frame * 2 - 2) max 0) color
+	disc pixels:mut 12 (3 + frame) (3 + frame) 1 0 color
+	ret pixels
+
+// The hand with a tool in it, 64×56; `kick` pushes it back and down.
+fn:pub driver kick(int) -> list<int>
+	pixels [-1] repeat (64 * 56)
+	box pixels:mut 64 24 (4 + kick * 3) 39 (30 + kick * 3) (14 * 16 + 11)
+	box pixels:mut 64 28 (4 + kick * 3) 35 (10 + kick * 3) (14 * 16 + 4)
+	box pixels:mut 64 20 (30 + kick * 3) 43 (40 + kick * 3) (14 * 16 + 8)
+	box pixels:mut 64 16 (38 + kick * 3) 47 55 (3 * 16 + 9)
+	box pixels:mut 64 16 (38 + kick * 3) 22 55 (3 * 16 + 6)
+	ret pixels
+
+fn:pub flare -> list<int>
+	pixels [-1] repeat (32 * 24)
+	box pixels:mut 32 14 0 17 23 (9 * 16 + 14)
+	box pixels:mut 32 0 10 31 13 (9 * 16 + 12)
+	disc pixels:mut 32 16 12 8 0 (8 * 16 + 14)
+	disc pixels:mut 32 16 12 4 0 (12 * 16 + 15)
+	ret pixels
+
+// The bare hand, drawn further forward with every frame.
+fn:pub glove reach(int) -> list<int>
+	pixels [-1] repeat (64 * 56)
+	box pixels:mut 64 (30 - reach * 4) (26 - reach * 6) (50 - reach * 4) (46 - reach * 6) (3 * 16 + 10)
+	box pixels:mut 64 (30 - reach * 4) (26 - reach * 6) (50 - reach * 4) (30 - reach * 6) (3 * 16 + 13)
+	box pixels:mut 64 (34 - reach * 3) (44 - reach * 5) 56 55 (14 * 16 + 8)
+	ret pixels
+
+// A sound in the form of the WAD: hiss when `pitch` is 0, else a buzz whose tone slides, both dying away.
+fn:pub burst length(int) pitch(int) slide(int) -> buf<u8>
+	out(buf<u8>) buf<u8>
+	// The format 3, then 11025 samples a second and the count of bytes, low byte first.
+	for value in [3, 0, 17, 43]
+		out.add (value.to_u8:safe or 0)
+	left length + 32
+	for _ in 1..4
+		out.add ((left % 256).to_u8:safe or 0)
+		left /= 256
+	for _ in 1..16
+		out.add 128
+	seed 12345
+	phase 0
+	for i in 0..(length - 1)
+		seed = (seed * 1103515245 + 12345) % 2147483648
+		wave seed / 8388608 - 128
+		if pitch != 0
+			phase += pitch + slide * i / length
+			wave = seed / 67108864 - 16
+			if phase % 1000 < 500
+				wave += 90
+			else
+				wave -= 90
+		tall 128 + wave * (length - i) / length / 2
+		out.add (((tall max 0) min 255).to_u8:safe or 128)
+	for _ in 1..16
+		out.add 128
+	ret out

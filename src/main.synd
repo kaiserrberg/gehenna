@@ -1,0 +1,446 @@
+// The entry of the port.
+// `synd run` plays the built-in test map, `synd run -- data/game.wad E1M1` a map of a WAD.
+// `synd run -- shot [tics]` saves a picture to out/shot.png after that many tics;
+// with `walk` or `fire` the player does so meanwhile, `menu` draws the menu over it,
+// `bench` draws 600 frames first.
+// `synd run -- smoke` runs the window loop unseen and silent for 70 tics, to check it.
+// `synd run -- soak data/game.wad` sends a restless player through every map of the WAD.
+// `synd run -- shot 9000 demo DEMO1 data/game.wad` plays a recorded game of the WAD first.
+use std/gpu
+use std/image
+use src/fixed
+use src/info
+use src/sim
+use src/level
+use src/wad
+use src/video
+use src/r_data
+use src/r_state
+use src/r_main
+use src/r_things
+use src/testmap
+use src/i_video
+use src/i_input
+use src/p_setup
+use src/p_tick
+use src/g_view
+use src/g_hud
+use src/g_font
+use src/g_anim
+use src/g_soak
+use src/g_demo
+use src/g_bar
+use std/time
+use src/g_dump
+use src/s_sound
+
+VOLUME:const 0.8
+
+fn:safe open_data path(str):ref -> wad.Wad
+	if path.is_empty
+		ret wad.parse:pass testmap.build
+	ret wad.open:pass path
+
+fn digit name(str):ref at(int) -> int
+	letters name.to_buf
+	ret (letters.get at or 48).to_int - 48
+
+// A map is named ExMy or MAPxx; the number says which bosses end it.
+fn:safe start wad_file(wad.Wad):ref art(r_data.Art):ref map_name(str):ref player(sim.Player):own skill(int) -> sim.World
+	map level.load:pass wad_file art map_name
+	commercial map_name.starts "MAP"
+	episode 1
+	number (digit map_name 3) * 10 + (digit map_name 4)
+	if !commercial
+		episode = digit map_name 1
+		number = digit map_name 3
+	w p_setup.build:pass map:own art player:own p_tick.act skill episode number commercial
+	w.skyflat = art.skyflat
+	ret w
+
+// Where the way out leads; the secret way goes to a map of its own.
+fn next_map name(str):ref isSecret(bool) -> str
+	if name.starts "MAP"
+		number (digit name 3) * 10 + (digit name 4)
+		if isSecret and number == 15
+			number = 31
+		elif isSecret and number == 31
+			number = 32
+		elif number == 31 or number == 32
+			number = 16
+		else
+			number += 1
+		if number < 10
+			ret "MAP0{number}"
+		ret "MAP{number}"
+	episode digit name 1
+	number digit name 3
+	if isSecret
+		number = 9
+	elif number == 8
+		// The last map of an episode: the next episode follows, the first after the last.
+		episode = episode % 4 + 1
+		number = 1
+	elif number == 9
+		match episode
+			1 -> number = 4
+			2 -> number = 6
+			3 -> number = 7
+			_ -> number = 3
+	else
+		number += 1
+	ret "E{episode}M{number}"
+
+// The sky behind the open ceilings: one for each episode, three along the numbered maps.
+fn sky_of name(str):ref -> str
+	if name.starts "MAP"
+		number (digit name 3) * 10 + (digit name 4)
+		if number < 12
+			ret "SKY1"
+		if number < 21
+			ret "SKY2"
+		ret "SKY3"
+	ret "SKY{digit name 1}"
+
+// What stands over the view: the status bar of the data, or else a plain line of numbers.
+fn overlay screen(video.Screen):mut bar(g_bar.Bar):ref game(wad.Wad):ref font(g_font.Font):ref inks(g_font.Inks) w(sim.World):ref
+	if bar.back < 0
+		g_hud.status screen:mut font inks w
+		ret
+	g_bar.draw bar screen:mut game.bytes w
+	if w.player.messagetics > 0
+		g_bar.message bar screen:mut game.bytes w.player.message
+	g_hud.death screen:mut font inks w
+
+fn map_named isCommercial(bool) episode(int) number(int) -> str
+	if !isCommercial
+		ret "E{episode}M{number}"
+	if number < 10
+		ret "MAP0{number}"
+	ret "MAP{number}"
+
+fn held first(str) second(str) -> bool
+	ret gpu.key_down first or gpu.key_down second
+
+// What the keys and the mouse ask for in this tic.
+fn wish mouse_turn(int) -> sim.Cmd
+	cmd sim.Cmd
+	isFast gpu.key_down "Shift"
+	forward 50 if isFast else 25
+	side 40 if isFast else 24
+	spin 1280 if isFast else 640
+	if held "W" "Up"
+		cmd.forwardmove += forward
+	if held "S" "Down"
+		cmd.forwardmove -= forward
+	if gpu.key_down "D"
+		cmd.sidemove += side
+	if gpu.key_down "A"
+		cmd.sidemove -= side
+	if gpu.key_down "Left"
+		cmd.angleturn += spin
+	if gpu.key_down "Right"
+		cmd.angleturn -= spin
+	cmd.angleturn -= mouse_turn * 64
+	if gpu.key_down "Ctrl" or gpu.mouse_down "left"
+		cmd.buttons += sim.BT_ATTACK
+	if held "Space" "E"
+		cmd.buttons += sim.BT_USE
+	for i, key in ["1", "2", "3", "4", "5", "6", "7"]
+		if gpu.key_down key
+			cmd.buttons += sim.BT_CHANGE + i * 8
+			break
+	ret cmd
+
+fn items isStarted(bool) skill(int) -> list<str>
+	grade (["EASIEST", "EASY", "MEDIUM", "HARD", "NIGHTMARE"]).(skill) or ""
+	resume "CONTINUE" if isStarted else "PLAY"
+	ret [resume, "NEW GAME", "SKILL {grade}", "QUIT"]
+
+main
+	begun time.start
+	isShot "shot" in args
+	// `time` measures a run without a window, `frames` prints a fingerprint of every picture.
+	isTimed "time" in args
+	isHashed "frames" in args
+	path ""
+	map_name "MAP01"
+	tics 70
+	demo_name ""
+	shown 0
+	for i, word in args
+		if word.ends ".wad" or word.ends ".WAD"
+			path = word clone
+			map_name = (args.(i + 1) or "E1M1") clone
+		elif word == "demo"
+			demo_name = (args.(i + 1) or "DEMO1") clone
+		elif word == "objects"
+			shown = (args.(i + 1) or "").to_int or 0
+		elif word == "shot"
+			tics = (args.(i + 1) or "").to_int or tics
+	if "soak" in args
+		g_soak.run:safe path
+			on_fail err
+				print "soak: {err}"
+				exit 1
+		ret
+	game open_data:safe path
+		on_fail err
+			print "no data: {err}"
+			exit 1
+	art r_data.load:safe game
+		on_fail err
+			print "bad data: {err}"
+			exit 1
+	names(list<str>) []
+	for name in (info.SPRITE_NAMES.split " ")
+		names add (name clone)
+	defs r_things.load:safe game names
+		on_fail err
+			print "bad sprites: {err}"
+			exit 1
+	palettes g_hud.tints (wad.data game (wad.find game "PLAYPAL"))
+	plain(buf<u8>) buf<u8>
+	if :first_palette palettes.(0)
+		plain.add first_palette
+	inks g_font.inks plain
+	font g_font.load
+	anims g_anim.load game art
+	bank s_sound.load game
+	// With the status bar of the data the view takes ten blocks, without it the whole screen.
+	bar g_bar.load game
+	frame r_main.renderer (10 if bar.back >= 0 else 11)
+	screen video.blank
+	skill sim.SK_MEDIUM
+	current map_name clone
+	orders(list<sim.Cmd>) []
+	if !demo_name.is_empty
+		demo g_demo.read:safe game demo_name
+			on_fail err
+				print "no demo: {err}"
+				exit 1
+		skill = demo.skill
+		current = map_named ((wad.find game "MAP01") >= 0) demo.episode demo.gamemap
+		orders = demo.orders clone
+	w start:safe game art current (p_setup.new_player) skill
+		on_fail err
+			print "no map: {err}"
+			exit 1
+	g_bar.start bar:mut w
+	// The test map has a sky of its own.
+	frame.view.skytexture = r_data.texture_number art ("SKY" if path.is_empty else (sky_of current))
+	colors(buf<u8>) buf<u8>
+	colors.resize (320 * 200 * 4) 255
+	if isShot
+		if isTimed
+			print "loaded in {begun.elapsed_ms} ms"
+		simMs 0.0
+		drawMs 0.0
+		drawn 0
+		died 0
+		for i in 1..tics
+			if w.player.state == sim.PST_REBORN
+				again start:safe game art current (p_setup.new_player) skill
+					on_fail err
+						print "no map: {err}"
+						exit 1
+				// The row of random numbers goes on, as in the original.
+				again.rnd = w.rnd
+				w = again
+				g_bar.start bar:mut w
+			w.player.cmd = sim.Cmd
+			if "walk" in args
+				w.player.cmd.forwardmove = 25
+			if "fire" in args and i > 20
+				w.player.cmd.buttons = sim.BT_ATTACK
+			if !orders.is_empty
+				// `god` is for long random runs: the way out is ignored and the player is looked after.
+				if i > orders.len or (w.exit != 0 and !("god" in args))
+					break
+				w.exit = 0
+				w.player.cmd = orders.(i - 1) or (sim.Cmd)
+				if "god" in args
+					g_dump.pamper w:mut i
+				if i % (700 if !("trace" in args) else 35) == 0
+					where sim.body w w.player.mo
+					print "tic {i}: at {where.x / 65536} {where.y / 65536} z {where.z / 65536}, health {w.player.health}, kills {w.player.killcount}, ammo {sim.at w.player.ammo sim.AM_CLIP} {sim.at w.player.ammo sim.AM_SHELL}, rnd {w.rnd}"
+			watch time.start
+			p_tick.tick w:mut
+			g_anim.step art:mut anims (w.leveltime - 1)
+			simMs += watch.elapsed_ms
+			g_bar.tick bar:mut w
+			w.sounds.clear
+			// Both draw after every tic, as a running game does.
+			if isTimed or isHashed
+				watch.restart
+				g_view.draw frame:mut screen:mut w:mut art game defs
+				drawMs += watch.elapsed_ms
+				drawn += 1
+				if isHashed
+					print "F {i} {g_dump.frame_hash screen.pixels (320 * frame.view.height)}"
+			if "dump" in args
+				print (g_dump.state_line w i)
+			if shown > 0 and i >= shown - 1 and i <= shown
+				g_dump.print_objects w i
+			if !orders.is_empty and died == 0 and w.player.state != sim.PST_LIVE
+				died = i
+				moving 0
+				pressed 0
+				for n in i..(orders.len - 1)
+					later orders.(n) or (sim.Cmd)
+					if later.forwardmove != 0 or later.sidemove != 0
+						moving += 1
+					if later.buttons == sim.BT_USE
+						pressed += 1
+				print "died at tic {i}; of the {orders.len - i} orders after it {moving} walk and {pressed} press use"
+		if isTimed
+			print "time: tics {drawn} sim {simMs} ms draw {drawMs} ms"
+		if !orders.is_empty
+			print "{current}: {orders.len} recorded tics, {w.leveltime} played, exit {w.exit}"
+		// `bench` turns around on the spot first, to measure the drawing alone.
+		for _ in 1..(600 if "bench" in args else 0)
+			hands w.player.mo
+			mo sim.get w hands
+			mo.angle = fixed.turn (mo.angle + 71582788)
+			sim.save w:mut hands mo
+			g_view.draw frame:mut screen:mut w:mut art game defs
+		g_view.draw frame:mut screen:mut w:mut art game defs
+		overlay screen:mut bar game font inks w
+		if "menu" in args
+			choices items true skill
+			g_hud.menu screen:mut font inks choices 0
+		print "health {w.player.health}, ammo {sim.at w.player.ammo sim.AM_CLIP}, kills {w.player.killcount}/{w.totalkills}, objects {w.thinkers.len}"
+		if :tint palettes.(g_hud.tint_of w)
+			i_video.rgba screen.pixels tint colors:mut
+		shot image.from_pixels:safe 320 200 colors
+			on_fail err
+				print "no shot: {err}"
+				exit 1
+		shot.save:safe "out/shot.png"
+			on_fail err
+				print "no shot: {err}"
+		ret
+	isSmoke "smoke" in args
+	loud 0.0 if isSmoke else VOLUME
+	win gpu.window:safe "gehenna" 960 600 vsync true hidden: isSmoke
+		on_fail err
+			print "no window: {err}"
+			exit 1
+	mouse i_input.Mouse
+	isOpen true
+	isStarted false
+	// The unseen run begins a new game by itself, as Enter in the menu would.
+	wantsNew isSmoke
+	chosen 0
+	on key_press "Escape"
+		if isStarted
+			isOpen = !isOpen
+			chosen = 0
+	on key_press "Up"
+		if isOpen
+			chosen = (chosen + 3) % 4
+	on key_press "Down"
+		if isOpen
+			chosen = (chosen + 1) % 4
+	on key_press "Enter"
+		if isOpen
+			// The first game begins with the skill chosen in the menu.
+			if chosen == 0 and isStarted
+				isOpen = false
+			elif chosen == 0 or chosen == 1
+				wantsNew = true
+			elif chosen == 2
+				skill = (skill + 1) % 5
+			else
+				break
+	// The picture changes only with a tic: it is drawn once and shown as often as the screen asks.
+	picture(option<gpu.Texture>) none
+	isStale true
+	// The world moves 35 times a second, as in the original.
+	fixed_step 35 dt
+		isStale = true
+		if wantsNew
+			fresh start:safe game art map_name (p_setup.new_player) skill
+				on_fail err
+					print "no map: {err}"
+					exit 1
+			w = fresh
+			g_bar.start bar:mut w
+			current = map_name clone
+			if !path.is_empty
+				frame.view.skytexture = r_data.texture_number art (sky_of current)
+			wantsNew = false
+			isOpen = false
+			isStarted = true
+		if isOpen
+			i_input.release mouse:mut
+		else
+			w.player.cmd = wish (0 if isSmoke else (i_input.turn mouse:mut))
+			if isSmoke
+				w.player.cmd.buttons = sim.BT_ATTACK
+			p_tick.tick w:mut
+			g_bar.tick bar:mut w
+			g_anim.step art:mut anims (w.leveltime - 1)
+			s_sound.play bank w:mut loud
+			if w.player.state == sim.PST_REBORN
+				again start:safe game art current (p_setup.new_player) skill
+					on_fail err
+						print "no map: {err}"
+						exit 1
+				again.rnd = w.rnd
+				w = again
+				g_bar.start bar:mut w
+			elif w.exit != 0
+				wanted next_map current (w.exit == 2)
+				if (wad.find game wanted) >= 0
+					current = wanted
+					if !path.is_empty
+						frame.view.skytexture = r_data.texture_number art (sky_of current)
+				kept w.player clone
+				onward start:safe game art current kept:own skill
+					on_fail err
+						print "no map: {err}"
+						exit 1
+				onward.rnd = w.rnd
+				w = onward
+				g_bar.start bar:mut w
+	frame _dt
+		if :held picture
+			if held.is_lost
+				isStale = true
+		if isStale
+			isStale = false
+			title wad.find game "TITLEPIC"
+			if !isStarted and title >= 0
+				video.draw_patch screen:mut game.bytes (wad.lump_start game title) 0 0
+			else
+				g_view.draw frame:mut screen:mut w:mut art game defs
+				overlay screen:mut bar game font inks w
+			if isOpen
+				choices items isStarted skill
+				g_hud.menu screen:mut font inks choices chosen
+			tint 0 if isOpen else (g_hud.tint_of w)
+			if :shade palettes.(tint)
+				picture = i_video.upload screen.pixels shade colors:mut
+		if :held picture
+			i_video.stretch held (vec2 960.0 600.0)
+		gpu.present win
+		if isSmoke and w.leveltime >= 70
+			print "window loop: {w.leveltime} tics, health {w.player.health}, ammo {sim.at w.player.ammo sim.AM_CLIP}"
+			break
+	i_input.release mouse:mut
+
+test "maps follow one another, the secret ones aside"
+	assert (next_map "MAP01" false) == "MAP02"
+	assert (next_map "MAP09" false) == "MAP10"
+	assert (next_map "MAP15" true) == "MAP31"
+	assert (next_map "MAP31" false) == "MAP16"
+	assert (next_map "E1M1" false) == "E1M2"
+	assert (next_map "E1M3" true) == "E1M9"
+	assert (next_map "E1M9" false) == "E1M4"
+	assert (next_map "E1M8" false) == "E2M1"
+	assert (next_map "E4M8" false) == "E1M1"
+	assert (sky_of "E3M2") == "SKY3"
+	assert (sky_of "MAP11") == "SKY1"
+	assert (sky_of "MAP12") == "SKY2"
+	assert (sky_of "MAP30") == "SKY3"

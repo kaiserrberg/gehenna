@@ -1,0 +1,295 @@
+// Things seen as flat pictures that turn to the eye, and what is held in the hands. Ported from r_things.c,
+// Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/math
+use std/mem
+use src/fixed
+use src/level
+use src/video
+use src/wad
+use src/r_data
+use src/r_state
+use src/r_view
+use src/r_draw
+use src/r_segs
+
+MINZ:const 262144
+MAXVISSPRITES:const 128
+BASEYCENTER:const 100
+
+struct:pub SpriteFrame
+	rotates(bool):pub
+	// Eight lumps, one for every side; -1 while none is found.
+	lumps(list<int>):pub
+	flips(list<bool>):pub
+
+struct:pub SpriteDef
+	frames(list<SpriteFrame>):pub
+
+// Puts the lump into the frame and the side that its name says: rotation 0 is every side.
+fn:safe install frames(list<SpriteFrame>):mut letter(int) turn_digit(int) lump(int) isFlipped(bool)
+	number letter - 65
+	side turn_digit - 48
+	if number < 0 or number >= 29 or side < 0 or side > 8
+		fail Error "sprite" "a sprite lump has a broken frame or side in its name (lump {lump}, frame {number}, side {side})"
+	while frames.len <= number
+		frames add (SpriteFrame false ([-1] repeat 8) ([false] repeat 8))
+	if :frame frames:mut.get_mut number
+		for r in 0..7
+			if side != 0 and r != side - 1
+				next
+			if r >= 0 and r < frame.lumps.len and r < frame.flips.len
+				frame.lumps.(r) = lump
+				frame.flips.(r) = isFlipped
+		if side != 0
+			frame.rotates = true
+
+// For every name of a sprite: its frames, found among the lumps between S_START and S_END.
+fn:pub:safe load wad_file(wad.Wad):ref names(list<str>):ref -> list<SpriteDef>
+	first (wad.need:pass wad_file "S_START") + 1
+	last (wad.need:pass wad_file "S_END") - 1
+	defs(list<SpriteDef>) []
+	for sprite in names
+		frames(list<SpriteFrame>) []
+		for lump in first..last
+			label wad.lump_name wad_file lump
+			if !(label.starts sprite)
+				next
+			letters label.to_buf
+			one (letters.get 4 or 0).to_int
+			side (letters.get 5 or 0).to_int
+			install:pass frames:mut one side lump false
+			if letters.len >= 8
+				two (letters.get 6 or 0).to_int
+				other (letters.get 7 or 0).to_int
+				install:pass frames:mut two other lump true
+		for frame in frames
+			if (frame.lumps.get 0 or -1) < 0
+				fail Error "sprite" "the sprite {sprite} has a frame without a picture"
+		defs add (SpriteDef frames:own)
+	ret defs
+
+fn project frame(r_state.Frame):mut wad_file(wad.Wad):ref defs(list<SpriteDef>):ref thing(r_state.Thing):ref
+	view_x frame.view.x
+	view_y frame.view.y
+	across_x thing.x - view_x
+	across_y thing.y - view_y
+	depth (fixed.mul across_x frame.view.cos) + (fixed.mul across_y frame.view.sin)
+	// Behind the eye.
+	if depth < MINZ
+		ret
+	scale fixed.div frame.view.projection depth
+	right -((fixed.mul across_y frame.view.cos) - (fixed.mul across_x frame.view.sin))
+	// Too far to the side.
+	if right.abs > depth * 4
+		ret
+	def defs.(thing.sprite) or ret
+	picture def.frames.(thing.frame.bit_and r_state.FF_FRAMEMASK) or ret
+	side 0
+	if picture.rotates
+		// The side that is turned to the eye.
+		toward r_view.angle_to frame.view thing.x thing.y
+		side = (fixed.turn (toward - thing.angle + (fixed.ANG45 / 2) * 9)).shift_right 29
+	lump picture.lumps.(side) or ret
+	isFlipped picture.flips.(side) or false
+	if lump < 0
+		ret
+	start wad.lump_start wad_file lump
+	width (wad.i16_at wad_file.bytes start) * fixed.FRACUNIT
+	leftoffset (wad.i16_at wad_file.bytes (start + 4)) * fixed.FRACUNIT
+	topoffset (wad.i16_at wad_file.bytes (start + 6)) * fixed.FRACUNIT
+	right -= leftoffset
+	x1 (frame.view.centerxfrac + (fixed.mul right scale)).shift_right fixed.FRACBITS
+	if x1 > frame.view.width
+		ret
+	right += width
+	x2 ((frame.view.centerxfrac + (fixed.mul right scale)).shift_right fixed.FRACBITS) - 1
+	if x2 < 0 or frame.sprites.len >= MAXVISSPRITES
+		ret
+	gzt thing.z + topoffset
+	left x1 max 0
+	right_edge x2 min (frame.view.width - 1)
+	step fixed.div fixed.FRACUNIT scale
+	startfrac width - 1 if isFlipped else 0
+	xiscale -step if isFlipped else step
+	if left > x1
+		startfrac += xiscale * (left - x1)
+	colormap frame.view.fixedcolormap
+	if (thing.flags.bit_and r_state.MF_SHADOW) != 0
+		colormap = -1
+	elif colormap < 0
+		if (thing.frame.bit_and r_state.FF_FULLBRIGHT) != 0
+			colormap = 0
+		else
+			colormap = r_view.scale_light frame.view frame.spritelight scale
+	frame.sprites add (r_state.VisSprite left right_edge thing.x thing.y thing.z gzt scale xiscale startfrac (gzt - frame.view.z) lump colormap thing.flags)
+
+// Adds the things of a sector once in a frame, however many parts of it are seen.
+fn:pub add_sector frame(r_state.Frame):mut wad_file(wad.Wad):ref defs(list<SpriteDef>):ref sector(int) lightlevel(int)
+	if frame.seen.(sector) or true
+		ret
+	if :mark frame.seen:mut.get_mut sector
+		mark = true
+	frame.spritelight = r_view.light_row frame.view lightlevel 0
+	count 0
+	if :numbers frame.sectorthings.(sector)
+		count = numbers.len
+	for i in 0..(count - 1)
+		number -1
+		if :numbers frame.sectorthings.(sector)
+			number = numbers.(i) or -1
+		thing frame.things.(number) or next
+		copy r_state.Thing thing.x thing.y thing.z thing.angle thing.sprite thing.frame thing.flags thing.sector
+		project frame:mut wad_file defs copy
+
+// Draws the columns of a picture between the two clip lines.
+fn draw_picture frame(r_state.Frame):mut screen(video.Screen):mut art(r_data.Art):ref wad_file(wad.Wad):ref vis(r_state.VisSprite):ref bottomline(list<int>):ref topline(list<int>):ref
+	start wad.lump_start wad_file vis.patch
+	width wad.i16_at wad_file.bytes start
+	iscale vis.xiscale.abs
+	topscreen frame.view.centeryfrac - (fixed.mul vis.texturemid vis.scale)
+	frac vis.startfrac
+	for x in vis.x1..vis.x2
+		column frac.shift_right fixed.FRACBITS
+		if column >= 0 and column < width
+			post start + (wad.i32_at wad_file.bytes (start + 8 + column * 4))
+			r_draw.patch_column screen:mut frame:mut art.colormaps vis.colormap x wad_file.bytes post topscreen vis.scale iscale vis.texturemid (r_state.at bottomline x) (r_state.at topline x)
+		frac += vis.xiscale
+
+fn draw_sprite frame(r_state.Frame):mut screen(video.Screen):mut map(level.Level):ref art(r_data.Art):ref wad_file(wad.Wad):ref sprite(r_state.VisSprite):ref clipbottom(list<int>):mut cliptop(list<int>):mut
+	// The two lines are shared by all sprites of a frame: only the columns of this one are reset.
+	for x in sprite.x1..sprite.x2
+		r_state.put clipbottom:mut x -2
+		r_state.put cliptop:mut x -2
+	// The walls, the nearest first: what stands before the thing hides a part of it.
+	i frame.drawsegs.len - 1
+	while i >= 0
+		number i
+		i -= 1
+		x1 0
+		x2 -1
+		silhouette 0
+		isMasked false
+		scale1 0
+		scale2 0
+		seg_number 0
+		bsilheight 0
+		tsilheight 0
+		topbase 0
+		bottombase 0
+		if :ds frame.drawsegs.(number)
+			x1 = ds.x1
+			x2 = ds.x2
+			silhouette = ds.silhouette
+			isMasked = ds.isMasked
+			scale1 = ds.scale1
+			scale2 = ds.scale2
+			seg_number = ds.seg
+			bsilheight = ds.bsilheight
+			tsilheight = ds.tsilheight
+			topbase = ds.topbase
+			bottombase = ds.bottombase
+		if x1 > sprite.x2 or x2 < sprite.x1 or (silhouette == 0 and !isMasked)
+			next
+		from x1 max sprite.x1
+		to x2 min sprite.x2
+		near scale1 max scale2
+		far scale1 min scale2
+		isBehind near < sprite.scale
+		if !isBehind and far < sprite.scale
+			if :seg map.segs.(seg_number)
+				isBehind = (r_view.point_on_seg_side sprite.gx sprite.gy seg) == 0
+		if isBehind
+			if isMasked
+				r_segs.draw_masked frame:mut screen:mut map art number from to
+			next
+		if sprite.gz >= bsilheight
+			silhouette = silhouette.bit_and r_state.SIL_TOP
+		if sprite.gzt <= tsilheight
+			silhouette = silhouette.bit_and r_state.SIL_BOTTOM
+		for x in from..to
+			if (silhouette.bit_and r_state.SIL_BOTTOM) != 0 and (r_state.at clipbottom x) == -2
+				r_state.put clipbottom:mut x (r_state.at frame.openings (bottombase + x))
+			if (silhouette.bit_and r_state.SIL_TOP) != 0 and (r_state.at cliptop x) == -2
+				r_state.put cliptop:mut x (r_state.at frame.openings (topbase + x))
+	for x in sprite.x1..sprite.x2
+		if (r_state.at clipbottom x) == -2
+			r_state.put clipbottom:mut x frame.view.height
+		if (r_state.at cliptop x) == -2
+			r_state.put cliptop:mut x -1
+	draw_picture frame:mut screen:mut art wad_file sprite clipbottom cliptop
+
+// The pictures in the hands, over everything else. `sector_light` is the light where the player stands.
+fn:pub draw_weapons frame(r_state.Frame):mut screen(video.Screen):mut art(r_data.Art):ref wad_file(wad.Wad):ref defs(list<SpriteDef>):ref weapons(list<r_state.Weapon>):ref sector_light(int) isUnseen(bool)
+	row r_view.light_row frame.view sector_light 0
+	bottomline [frame.view.height] repeat 320
+	topline [-1] repeat 320
+	for weapon in weapons
+		def defs.(weapon.sprite) or next
+		picture def.frames.(weapon.frame.bit_and r_state.FF_FRAMEMASK) or next
+		lump picture.lumps.(0) or next
+		isFlipped picture.flips.(0) or false
+		start wad.lump_start wad_file lump
+		width (wad.i16_at wad_file.bytes start) * fixed.FRACUNIT
+		leftoffset (wad.i16_at wad_file.bytes (start + 4)) * fixed.FRACUNIT
+		topoffset (wad.i16_at wad_file.bytes (start + 6)) * fixed.FRACUNIT
+		right weapon.sx - 160 * fixed.FRACUNIT - leftoffset
+		x1 (frame.view.centerxfrac + (fixed.mul right frame.view.pspritescale)).shift_right fixed.FRACBITS
+		if x1 > frame.view.width
+			next
+		right += width
+		x2 ((frame.view.centerxfrac + (fixed.mul right frame.view.pspritescale)).shift_right fixed.FRACBITS) - 1
+		if x2 < 0
+			next
+		texturemid BASEYCENTER * fixed.FRACUNIT + fixed.FRACUNIT / 2 - (weapon.sy - topoffset)
+		left x1 max 0
+		xiscale -frame.view.pspriteiscale if isFlipped else frame.view.pspriteiscale
+		startfrac width - 1 if isFlipped else 0
+		if left > x1
+			startfrac += xiscale * (left - x1)
+		colormap frame.view.fixedcolormap
+		if isUnseen
+			colormap = -1
+		elif colormap < 0
+			if (weapon.frame.bit_and r_state.FF_FULLBRIGHT) != 0
+				colormap = 0
+			else
+				colormap = r_view.scale_light frame.view row 1048576
+		vis r_state.VisSprite left (x2 min (frame.view.width - 1)) 0 0 0 0 frame.view.pspritescale xiscale startfrac texturemid lump colormap 0
+		draw_picture frame:mut screen:mut art wad_file vis bottomline topline
+
+// Things from the farthest to the nearest, then what is left of the see-through walls.
+fn:pub draw_masked frame(r_state.Frame):mut screen(video.Screen):mut map(level.Level):ref art(r_data.Art):ref wad_file(wad.Wad):ref
+	order(list<int>) []
+	for i in 0..(frame.sprites.len - 1)
+		scale 0
+		if :sprite frame.sprites.(i)
+			scale = sprite.scale
+		// Among equals the one added first is drawn first.
+		at order.len
+		while at > 0
+			before 0
+			if :other frame.sprites.(order.(at - 1) or 0)
+				before = other.scale
+			if before <= scale
+				break
+			at -= 1
+		order:mut.insert:safe at i
+			on_fail _
+				pass
+	clipbottom [-2] repeat 320
+	cliptop [-2] repeat 320
+	for number in order
+		if :sprite frame.sprites.(number)
+			vis r_state.VisSprite sprite.x1 sprite.x2 sprite.gx sprite.gy sprite.gz sprite.gzt sprite.scale sprite.xiscale sprite.startfrac sprite.texturemid sprite.patch sprite.colormap sprite.flags
+			draw_sprite frame:mut screen:mut map art wad_file vis clipbottom:mut cliptop:mut
+	i frame.drawsegs.len - 1
+	while i >= 0
+		x1 0
+		x2 -1
+		if :ds frame.drawsegs.(i)
+			if ds.isMasked
+				x1 = ds.x1
+				x2 = ds.x2
+		if x2 >= x1
+			r_segs.draw_masked frame:mut screen:mut map art i x1 x2
+		i -= 1

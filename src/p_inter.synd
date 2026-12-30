@@ -1,0 +1,435 @@
+// Harm, death and picking things up.
+// Ported from p_inter.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0); the messages are ours.
+use std/mem
+use std/math
+use src/fixed
+use src/info
+use src/sim
+use src/p_mobj
+
+BONUS:const 6
+MAXAMMO:const [200, 50, 300, 50]
+CLIPAMMO:const [10, 4, 20, 1]
+
+fn owned w(sim.World):ref weapon(int) -> bool
+	ret (sim.at w.player.weaponowned weapon) != 0
+
+// The weapon worth switching to when the first of its ammo is picked up.
+fn switch_for w(sim.World):mut ammo(int)
+	ready w.player.readyweapon
+	weak ready == sim.WP_FIST or ready == sim.WP_PISTOL
+	if ammo == sim.AM_CLIP and ready == sim.WP_FIST
+		w.player.pendingweapon = sim.WP_CHAINGUN if (owned w sim.WP_CHAINGUN) else sim.WP_PISTOL
+	elif ammo == sim.AM_SHELL and weak and (owned w sim.WP_SHOTGUN)
+		w.player.pendingweapon = sim.WP_SHOTGUN
+	elif ammo == sim.AM_CELL and weak and (owned w sim.WP_PLASMA)
+		w.player.pendingweapon = sim.WP_PLASMA
+	elif ammo == sim.AM_MISL and ready == sim.WP_FIST and (owned w sim.WP_MISSILE)
+		w.player.pendingweapon = sim.WP_MISSILE
+
+// `clips` loads of ammo, half a load when 0; false when there is no room.
+fn:pub give_ammo w(sim.World):mut ammo(int) clips(int) -> bool
+	if ammo < 0 or ammo >= sim.NUMAMMO
+		ret false
+	had sim.at w.player.ammo ammo
+	most sim.at w.player.maxammo ammo
+	if had == most
+		ret false
+	load CLIPAMMO.(ammo) or 0
+	amount clips * load if clips != 0 else load / 2
+	if w.skill == sim.SK_BABY or w.skill == sim.SK_NIGHTMARE
+		amount *= 2
+	sim.put w.player.ammo:mut ammo ((had + amount) min most)
+	if had == 0
+		switch_for w:mut ammo
+	ret true
+
+fn:pub give_weapon w(sim.World):mut weapon(int) dropped(bool) -> bool
+	ammo (sim.weapon_info weapon).ammo
+	gave_ammo false
+	if ammo != sim.AM_NOAMMO
+		gave_ammo = give_ammo w:mut ammo (1 if dropped else 2)
+	if owned w weapon
+		ret gave_ammo
+	sim.put w.player.weaponowned:mut weapon 1
+	w.player.pendingweapon = weapon
+	ret true
+
+fn:pub give_body w(sim.World):mut amount(int) -> bool
+	if w.player.health >= sim.MAXHEALTH
+		ret false
+	w.player.health = (w.player.health + amount) min sim.MAXHEALTH
+	hands w.player.mo
+	mo sim.get w hands
+	mo.health = w.player.health
+	sim.save w:mut hands mo
+	ret true
+
+fn give_armor w(sim.World):mut kind(int) -> bool
+	points kind * 100
+	if w.player.armorpoints >= points
+		ret false
+	w.player.armortype = kind
+	w.player.armorpoints = points
+	ret true
+
+// Takes a keycard; the message is said only for a new one.
+fn give_card w(sim.World):mut card(int) name(str)
+	if (sim.at w.player.cards card) != 0
+		ret
+	sim.say w:mut name
+	w.player.bonuscount = BONUS
+	sim.put w.player.cards:mut card 1
+
+fn give_power w(sim.World):mut power(int) -> bool
+	if power == sim.PW_INVULNERABILITY
+		sim.put w.player.powers:mut power sim.INVULNTICS
+		ret true
+	if power == sim.PW_INVISIBILITY
+		sim.put w.player.powers:mut power sim.INVISTICS
+		hands w.player.mo
+		mo sim.get w hands
+		mo.flags = sim.set_bit mo.flags info.MF_SHADOW
+		sim.save w:mut hands mo
+		ret true
+	if power == sim.PW_INFRARED
+		sim.put w.player.powers:mut power sim.INFRATICS
+		ret true
+	if power == sim.PW_IRONFEET
+		sim.put w.player.powers:mut power sim.IRONTICS
+		ret true
+	if power == sim.PW_STRENGTH
+		_ give_body w:mut 100
+		sim.put w.player.powers:mut power 1
+		ret true
+	if (sim.at w.player.powers power) != 0
+		ret false
+	sim.put w.player.powers:mut power 1
+	ret true
+
+// Adds to health or armour past the usual full, up to 200.
+fn boost w(sim.World):mut health(int)
+	w.player.health = (w.player.health + health) min 200
+	hands w.player.mo
+	mo sim.get w hands
+	mo.health = w.player.health
+	sim.save w:mut hands mo
+
+fn backpack w(sim.World):mut
+	if !w.player.backpack
+		for i in 0..(sim.NUMAMMO - 1)
+			sim.put w.player.maxammo:mut i ((sim.at w.player.maxammo i) * 2)
+		w.player.backpack = true
+	for i in 0..(sim.NUMAMMO - 1)
+		_ give_ammo w:mut i 1
+
+// Ammunition by the sprite of its thing: the kind, the clips, the message.
+fn ammo_pickup w(sim.World):mut sprite(int) dropped(bool) -> tuple<bool, bool>
+	kind -1
+	clips 1
+	text ""
+	if sprite == info.SPR_CLIP
+		kind = sim.AM_CLIP
+		clips = 0 if dropped else 1
+		text = "A clip of bullets"
+	elif sprite == info.SPR_AMMO
+		kind = sim.AM_CLIP
+		clips = 5
+		text = "A box of bullets"
+	elif sprite == info.SPR_ROCK
+		kind = sim.AM_MISL
+		text = "A rocket"
+	elif sprite == info.SPR_BROK
+		kind = sim.AM_MISL
+		clips = 5
+		text = "A crate of rockets"
+	elif sprite == info.SPR_CELL
+		kind = sim.AM_CELL
+		text = "An energy cell"
+	elif sprite == info.SPR_CELP
+		kind = sim.AM_CELL
+		clips = 5
+		text = "An energy pack"
+	elif sprite == info.SPR_SHEL
+		kind = sim.AM_SHELL
+		text = "Four shells"
+	elif sprite == info.SPR_SBOX
+		kind = sim.AM_SHELL
+		clips = 5
+		text = "A box of shells"
+	if kind < 0
+		ret (false, false)
+	if !(give_ammo w:mut kind clips)
+		ret (true, false)
+	sim.say w:mut text
+	ret (true, true)
+
+fn weapon_pickup w(sim.World):mut sprite(int) dropped(bool) -> tuple<bool, bool>
+	weapon -1
+	text ""
+	thrown false
+	if sprite == info.SPR_BFUG
+		weapon = sim.WP_BFG
+		text = "The heaviest gun of all"
+	elif sprite == info.SPR_MGUN
+		weapon = sim.WP_CHAINGUN
+		text = "A rotary gun"
+		thrown = dropped
+	elif sprite == info.SPR_CSAW
+		weapon = sim.WP_CHAINSAW
+		text = "A saw"
+	elif sprite == info.SPR_LAUN
+		weapon = sim.WP_MISSILE
+		text = "A rocket launcher"
+	elif sprite == info.SPR_PLAS
+		weapon = sim.WP_PLASMA
+		text = "An energy rifle"
+	elif sprite == info.SPR_SHOT
+		weapon = sim.WP_SHOTGUN
+		text = "A shotgun"
+		thrown = dropped
+	elif sprite == info.SPR_SGN2
+		weapon = sim.WP_SUPERSHOTGUN
+		text = "A double-barrelled shotgun"
+		thrown = dropped
+	if weapon < 0
+		ret (false, false)
+	if !(give_weapon w:mut weapon thrown)
+		ret (true, false)
+	sim.say w:mut text
+	ret (true, true)
+
+fn key_pickup w(sim.World):mut sprite(int) -> bool
+	if sprite == info.SPR_BKEY
+		give_card w:mut sim.IT_BLUECARD "A blue keycard"
+	elif sprite == info.SPR_YKEY
+		give_card w:mut sim.IT_YELLOWCARD "A yellow keycard"
+	elif sprite == info.SPR_RKEY
+		give_card w:mut sim.IT_REDCARD "A red keycard"
+	elif sprite == info.SPR_BSKU
+		give_card w:mut sim.IT_BLUESKULL "A blue skull key"
+	elif sprite == info.SPR_YSKU
+		give_card w:mut sim.IT_YELLOWSKULL "A yellow skull key"
+	elif sprite == info.SPR_RSKU
+		give_card w:mut sim.IT_REDSKULL "A red skull key"
+	else
+		ret false
+	ret true
+
+// The powers: whether it was one, and whether it was taken.
+fn power_pickup w(sim.World):mut sprite(int) -> tuple<bool, bool>
+	power -1
+	text ""
+	if sprite == info.SPR_PINV
+		power = sim.PW_INVULNERABILITY
+		text = "Nothing can hurt you"
+	elif sprite == info.SPR_PSTR
+		power = sim.PW_STRENGTH
+		text = "Fists of fury"
+	elif sprite == info.SPR_PINS
+		power = sim.PW_INVISIBILITY
+		text = "Hard to see"
+	elif sprite == info.SPR_SUIT
+		power = sim.PW_IRONFEET
+		text = "A protective suit"
+	elif sprite == info.SPR_PMAP
+		power = sim.PW_ALLMAP
+		text = "The plan of the level"
+	elif sprite == info.SPR_PVIS
+		power = sim.PW_INFRARED
+		text = "Night sight"
+	if power < 0
+		ret (false, false)
+	if !(give_power w:mut power)
+		ret (true, false)
+	sim.say w:mut text
+	if power == sim.PW_STRENGTH and w.player.readyweapon != sim.WP_FIST
+		w.player.pendingweapon = sim.WP_FIST
+	ret (true, true)
+
+// Health and armour: whether it was one, and whether it was taken.
+fn body_pickup w(sim.World):mut sprite(int) -> tuple<bool, bool>
+	if sprite == info.SPR_ARM1 or sprite == info.SPR_ARM2
+		kind 1 if sprite == info.SPR_ARM1 else 2
+		if !(give_armor w:mut kind)
+			ret (true, false)
+		sim.say w:mut ("Light armour" if kind == 1 else "Heavy armour")
+	elif sprite == info.SPR_BON1
+		boost w:mut 1
+		sim.say w:mut "A drop of health"
+	elif sprite == info.SPR_BON2
+		w.player.armorpoints = (w.player.armorpoints + 1) min 200
+		if w.player.armortype == 0
+			w.player.armortype = 1
+		sim.say w:mut "A scrap of armour"
+	elif sprite == info.SPR_SOUL
+		boost w:mut 100
+		sim.say w:mut "Overcharge"
+	elif sprite == info.SPR_MEGA
+		// Only the games of numbered maps have it.
+		if !w.commercial
+			ret (false, false)
+		w.player.health = 200
+		boost w:mut 0
+		_ give_armor w:mut 2
+		sim.say w:mut "Full recovery"
+	elif sprite == info.SPR_STIM
+		if !(give_body w:mut 10)
+			ret (true, false)
+		sim.say w:mut "A stimulant"
+	elif sprite == info.SPR_MEDI
+		needed w.player.health < 25
+		if !(give_body w:mut 25)
+			ret (true, false)
+		sim.say w:mut ("A medical kit, just in time" if needed else "A medical kit")
+	else
+		ret (false, false)
+	ret (true, true)
+
+// The player walks into something that can be picked up.
+fn:pub touch w(sim.World):mut special(mem.Id<sim.Mobj>) toucher(mem.Id<sim.Mobj>)
+	thing sim.get w special
+	mo sim.body w toucher
+	delta thing.z - mo.z
+	if delta > mo.height or delta < -8 * fixed.FRACUNIT or mo.health <= 0 or !mo.isplayer
+		ret
+	sprite thing.sprite
+	dropped sim.any_bit thing.flags info.MF_DROPPED
+	sound info.SFX_ITEMUP
+	known, taken body_pickup w:mut sprite
+	if !known
+		known, taken = power_pickup w:mut sprite
+		if taken
+			sound = info.SFX_GETPOW
+	if !known
+		known, taken = ammo_pickup w:mut sprite dropped
+	if !known
+		known, taken = weapon_pickup w:mut sprite dropped
+		if taken
+			sound = info.SFX_WPNUP
+	if !known and sprite == info.SPR_BPAK
+		backpack w:mut
+		sim.say w:mut "A bag full of ammunition"
+		known = true
+		taken = true
+	if !known
+		known = key_pickup w:mut sprite
+		taken = known
+	if !taken
+		ret
+	if sim.any_bit thing.flags info.MF_COUNTITEM
+		w.player.itemcount += 1
+	p_mobj.remove w:mut special
+	w.player.bonuscount += BONUS
+	sim.local_sound w:mut sound
+
+fn:pub kill w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) source(mem.Id<sim.Mobj>) target(mem.Id<sim.Mobj>)
+	mo sim.get w target
+	kind info.kind mo.kind
+	mo.flags = sim.clear_bit mo.flags (info.MF_SHOOTABLE + info.MF_FLOAT + info.MF_SKULLFLY)
+	if mo.kind != info.MT_SKULL
+		mo.flags = sim.clear_bit mo.flags info.MF_NOGRAVITY
+	mo.flags = sim.set_bit mo.flags (info.MF_CORPSE + info.MF_DROPOFF)
+	mo.height = mo.height.shift_right 2
+	counts sim.any_bit mo.flags info.MF_COUNTKILL
+	// Every dead monster is the player's, whoever did it.
+	if counts
+		w.player.killcount += 1
+	if mo.isplayer
+		mo.flags = sim.clear_bit mo.flags info.MF_SOLID
+		w.player.state = sim.PST_DEAD
+	sim.save w:mut target mo
+	if mo.isplayer
+		p_mobj.set_psprite w:mut acts 0 (sim.weapon_info w.player.readyweapon).down
+	gib mo.health < -kind.spawnhealth and kind.xdeathstate != 0
+	_ p_mobj.set_state w:mut acts target (kind.xdeathstate if gib else kind.deathstate)
+	if sim.alive w target
+		p_mobj.jitter w:mut target
+	item -1
+	if mo.kind == info.MT_WOLFSS or mo.kind == info.MT_POSSESSED
+		item = info.MT_CLIP
+	elif mo.kind == info.MT_SHOTGUY
+		item = info.MT_SHOTGUN
+	elif mo.kind == info.MT_CHAINGUY
+		item = info.MT_CHAINGUN
+	if item < 0
+		ret
+	id p_mobj.spawn w:mut mo.x mo.y sim.ONFLOORZ item
+	loot sim.get w id
+	loot.flags = sim.set_bit loot.flags info.MF_DROPPED
+	sim.save w:mut id loot
+
+// What the armour takes of a blow to the player; what is left goes to health.
+fn absorb w(sim.World):mut amount(int) -> int
+	if w.player.armortype == 0
+		ret amount
+	saved amount / 3 if w.player.armortype == 1 else amount / 2
+	if w.player.armorpoints <= saved
+		saved = w.player.armorpoints
+		w.player.armortype = 0
+	w.player.armorpoints -= saved
+	ret amount - saved
+
+// `inflictor` is what struck (it pushes), `source` who is to blame; either may be nobody.
+fn:pub damage w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) target(mem.Id<sim.Mobj>) inflictor(mem.Id<sim.Mobj>) source(mem.Id<sim.Mobj>) amount(int)
+	if !(sim.alive w target)
+		ret
+	mo sim.get w target
+	if !(sim.any_bit mo.flags info.MF_SHOOTABLE) or mo.health <= 0
+		ret
+	if sim.any_bit mo.flags info.MF_SKULLFLY
+		mo.momx = 0
+		mo.momy = 0
+		mo.momz = 0
+	harm amount
+	if mo.isplayer and w.skill == sim.SK_BABY
+		harm = harm.shift_right 1
+	blamed sim.alive w source
+	who sim.body w source
+	sawing blamed and who.isplayer and w.player.readyweapon == sim.WP_CHAINSAW
+	if (sim.alive w inflictor) and !(sim.any_bit mo.flags info.MF_NOCLIP) and !sawing
+		from sim.body w inflictor
+		angle fixed.point_angle (mo.x - from.x) (mo.y - from.y)
+		mass (info.kind mo.kind).mass max 1
+		// The product runs over for the 10000 of a telefrag and throws backwards, as in the original.
+		thrust (fixed.wrap (harm * 8192 * 100)) / mass
+		// A light last blow from below may throw the body towards the shooter.
+		if harm < 40 and harm > mo.health and mo.z - from.z > 64 * fixed.FRACUNIT and (sim.any_bit (sim.random w:mut) 1)
+			angle = fixed.turn (angle + fixed.ANG180)
+			thrust = fixed.wrap (thrust * 4)
+		fine angle.shift_right fixed.ANGLETOFINESHIFT
+		mo.momx = fixed.wrap (mo.momx + (fixed.mul thrust (fixed.cosine fine)))
+		mo.momy = fixed.wrap (mo.momy + (fixed.mul thrust (fixed.sine fine)))
+	if mo.isplayer
+		// The floor that ends the level never kills.
+		if (sim.special_of w mo.sector) == 11 and harm >= mo.health
+			harm = mo.health - 1
+		immune (sim.any_bit w.player.cheats sim.CF_GODMODE) or (sim.at w.player.powers sim.PW_INVULNERABILITY) != 0
+		if harm < 1000 and immune
+			sim.save w:mut target mo
+			ret
+		harm = absorb w:mut harm
+		w.player.health = (w.player.health - harm) max 0
+		w.player.attacker = source
+		w.player.damagecount = (w.player.damagecount + harm) min 100
+	mo.health -= harm
+	sim.save w:mut target mo
+	if mo.health <= 0
+		kill w:mut acts source target
+		ret
+	kind info.kind mo.kind
+	if (sim.random w:mut) < kind.painchance and !(sim.any_bit mo.flags info.MF_SKULLFLY)
+		mo.flags = sim.set_bit mo.flags info.MF_JUSTHIT
+		sim.save w:mut target mo
+		_ p_mobj.set_state w:mut acts target kind.painstate
+	if !(sim.alive w target)
+		ret
+	mo = sim.get w target
+	mo.reactiontime = 0
+	angry (mo.threshold == 0 or mo.kind == info.MT_VILE) and blamed and source != target and who.kind != info.MT_VILE
+	if angry
+		mo.target = source
+		mo.threshold = sim.BASETHRESHOLD
+	sim.save w:mut target mo
+	if angry and mo.state == kind.spawnstate and kind.seestate != info.S_NULL
+		_ p_mobj.set_state w:mut acts target kind.seestate

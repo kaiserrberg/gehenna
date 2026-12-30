@@ -1,0 +1,138 @@
+// The game played on the test map without a window.
+use std/mem
+use src/fixed
+use src/info
+use src/sim
+use src/level
+use src/wad
+use src/r_data
+use src/testmap
+use src/p_setup
+use src/p_tick
+use src/p_map
+use src/p_spec
+use src/p_mobj
+use src/p_switch
+
+fn:safe begin -> sim.World
+	game wad.parse:pass testmap.build
+	art r_data.load:pass game
+	map level.load:pass game art "MAP01"
+	ret p_setup.build:pass map:own art (p_setup.new_player) p_tick.act sim.SK_MEDIUM 1 1 true
+
+fn play w(sim.World):mut tics(int) forward(int) buttons(int)
+	for _ in 1..tics
+		w.player.cmd = sim.Cmd forwardmove: forward buttons: buttons
+		p_tick.tick w:mut
+		w.sounds.clear
+
+fn banish_monsters w(sim.World):mut
+	found(list<mem.Id<sim.Mobj>>) []
+	for thinker in w.thinkers
+		if (sim.alive w thinker.mobj) and (sim.any_bit (sim.get w thinker.mobj).flags info.MF_COUNTKILL)
+			found add thinker.mobj
+	for id in found
+		p_mobj.remove w:mut id
+
+fn player w(sim.World):ref -> sim.Mobj
+	hands w.player.mo
+	ret sim.get w hands
+
+test "a level begins with the player, the things and two monsters"
+	w begin:pass
+	assert w.thinkers.len == 5
+	assert w.totalkills == 2
+	assert w.player.health == 100
+	assert (sim.at w.player.ammo sim.AM_CLIP) == 50
+
+test "walking crosses into the far room and stops at its wall"
+	w begin:pass
+	banish_monsters w:mut
+	play w:mut 200 25 0
+	at player w
+	assert at.x > 256 * fixed.FRACUNIT
+	assert at.x <= 496 * fixed.FRACUNIT
+	// Up the step.
+	assert at.z == 24 * fixed.FRACUNIT
+
+test "the pistol kills both monsters"
+	w begin:pass
+	play w:mut 350 0 sim.BT_ATTACK
+	assert w.player.killcount == 2
+	assert (sim.at w.player.ammo sim.AM_CLIP) < 50
+
+test "monsters left alone hurt the player"
+	w begin:pass
+	play w:mut 500 0 0
+	assert w.player.health < 100
+
+test "the same orders give the same game"
+	first begin:pass
+	play first:mut 300 10 sim.BT_ATTACK
+	second begin:pass
+	play second:mut 300 10 sim.BT_ATTACK
+	assert first.rnd == second.rnd
+	assert first.player.health == second.player.health
+	assert (player first).x == (player second).x
+
+test "rounds are picked up by walking over them"
+	w begin:pass
+	banish_monsters w:mut
+	hands w.player.mo
+	_ p_map.try_move w:mut p_tick.act hands (150 * fixed.FRACUNIT) (190 * fixed.FRACUNIT)
+	play w:mut 1 0 0
+	assert (sim.at w.player.ammo sim.AM_CLIP) == 60
+
+test "a door rises, waits and shuts"
+	w begin:pass
+	banish_monsters w:mut
+	if :far w.map.sectors:mut.get_mut 1
+		far.tag = 5
+	assert p_spec.do_door w:mut 5 p_spec.DOOR_NORMAL
+	play w:mut 10 0 0
+	assert (sim.ceiling_of w 1) == 124 * fixed.FRACUNIT
+	play w:mut 250 0 0
+	assert (sim.ceiling_of w 1) == (sim.floor_of w 1)
+	assert !(p_spec.busy w 1)
+
+test "a lift goes down and comes back up"
+	w begin:pass
+	banish_monsters w:mut
+	if :far w.map.sectors:mut.get_mut 1
+		far.tag = 7
+	if :edge w.map.lines:mut.get_mut 3
+		edge.tag = 7
+	assert p_spec.do_plat w:mut 3 p_spec.PLAT_LIFT 0
+	play w:mut 20 0 0
+	assert (sim.floor_of w 1) == 0
+	play w:mut 200 0 0
+	assert (sim.floor_of w 1) == 24 * fixed.FRACUNIT
+	assert !(p_spec.busy w 1)
+
+test "the two exit switches leave the level by their own ways"
+	w begin:pass
+	hands w.player.mo
+	if :plain w.map.lines:mut.get_mut 0
+		plain.special = 11
+	if :secret w.map.lines:mut.get_mut 1
+		secret.special = 51
+	_ p_switch.use_line w:mut p_tick.act hands 0 0
+	assert w.exit == 1
+	w.exit = 0
+	_ p_switch.use_line w:mut p_tick.act hands 1 0
+	assert w.exit == 2
+
+test "a lift that is walked onto makes one trip and stops"
+	w begin:pass
+	banish_monsters w:mut
+	if :far w.map.sectors:mut.get_mut 1
+		far.tag = 7
+	if :edge w.map.lines:mut.get_mut 3
+		edge.tag = 7
+		edge.special = 88
+	hands w.player.mo
+	p_switch.cross_line w:mut p_tick.act 3 0 hands
+	assert p_spec.busy w 1
+	play w:mut 500 0 0
+	assert (sim.floor_of w 1) == 24 * fixed.FRACUNIT
+	assert !(p_spec.busy w 1)

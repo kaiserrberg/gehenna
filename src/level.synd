@@ -1,0 +1,285 @@
+// A map: walls, rooms and the tree that orders them. Ported from p_setup.c and r_defs.h,
+// Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+// Pointers of the C code are numbers here, -1 for none; corners are kept inside the walls.
+use std/mem
+use std/math
+use src/fixed
+use src/wad
+use src/r_data
+
+ML_BLOCKING:const:pub 1
+ML_BLOCKMONSTERS:const:pub 2
+ML_TWOSIDED:const:pub 4
+ML_DONTPEGTOP:const:pub 8
+ML_DONTPEGBOTTOM:const:pub 16
+ML_SECRET:const:pub 32
+ML_SOUNDBLOCK:const:pub 64
+ML_DONTDRAW:const:pub 128
+ML_MAPPED:const:pub 256
+
+ST_HORIZONTAL:const:pub 0
+ST_VERTICAL:const:pub 1
+ST_POSITIVE:const:pub 2
+ST_NEGATIVE:const:pub 3
+
+NF_SUBSECTOR:const:pub 0x8000
+MAXRADIUS:const 2097152
+MAPBLOCKSHIFT:const:pub 23
+
+struct:pub:copy Box
+	top(int):pub
+	bottom(int):pub
+	left(int):pub
+	right(int):pub
+
+struct:pub Sector
+	floorheight(int):pub
+	ceilingheight(int):pub
+	floorpic(int):pub
+	ceilingpic(int):pub
+	lightlevel(int):pub
+	special(int):pub
+	tag(int):pub
+	soundtraversed(int):pub
+	// Where the sounds of the sector come from.
+	soundx(int):pub
+	soundy(int):pub
+	// The blocks of the blockmap that the sector touches.
+	blockbox(Box):pub
+	lines(list<int>):pub
+
+struct:pub:copy Side
+	textureoffset(int):pub
+	rowoffset(int):pub
+	toptexture(int):pub
+	bottomtexture(int):pub
+	midtexture(int):pub
+	sector(int):pub
+
+struct:pub:copy Line
+	x1(int):pub
+	y1(int):pub
+	x2(int):pub
+	y2(int):pub
+	dx(int):pub
+	dy(int):pub
+	flags(int):pub
+	special(int):pub
+	tag(int):pub
+	side0(int):pub
+	side1(int):pub
+	bbox(Box):pub
+	slopetype(int):pub
+	frontsector(int):pub
+	backsector(int):pub
+
+struct:pub:copy Subsector
+	sector(int):pub
+	numlines(int):pub
+	firstline(int):pub
+
+struct:pub:copy Seg
+	x1(int):pub
+	y1(int):pub
+	x2(int):pub
+	y2(int):pub
+	offset(int):pub
+	angle(int):pub
+	sidedef(int):pub
+	linedef(int):pub
+	frontsector(int):pub
+	backsector(int):pub
+
+struct:pub Node
+	x(int):pub
+	y(int):pub
+	dx(int):pub
+	dy(int):pub
+	box0(Box):pub
+	box1(Box):pub
+	child0(int):pub
+	child1(int):pub
+
+// A thing as the map places it, before the game makes something of it.
+struct:pub:copy Spot
+	x(int):pub
+	y(int):pub
+	angle(int):pub
+	kind(int):pub
+	options(int):pub
+
+struct:pub Level
+	sectors(list<Sector>):pub
+	sides(list<Side>):pub
+	lines(list<Line>):pub
+	subsectors(list<Subsector>):pub
+	segs(list<Seg>):pub
+	nodes(list<Node>):pub
+	spots(list<Spot>):pub
+	// Four numbers of the head, then the offsets and the lists of lines.
+	blockmap(list<int>):pub
+	blockorgx(int):pub
+	blockorgy(int):pub
+	blockwidth(int):pub
+	blockheight(int):pub
+	reject(buf<u8>):pub
+
+struct Corner
+	x(int)
+	y(int)
+
+// The height of a map in fixed point.
+fn units bytes(buf<u8>):ref at(int) -> int
+	ret (wad.i16_at bytes at) * 65536
+
+fn load_corners bytes(buf<u8>):ref -> list<Corner>
+	corners(list<Corner>) []
+	for i in 0..(bytes.len / 4 - 1)
+		corners add (Corner (units bytes (i * 4)) (units bytes (i * 4 + 2)))
+	ret corners
+
+fn load_sectors bytes(buf<u8>):ref art(r_data.Art):ref wad_file(wad.Wad):ref -> list<Sector>
+	sectors(list<Sector>) []
+	for i in 0..(bytes.len / 26 - 1)
+		at i * 26
+		floor wad.name_at bytes (at + 4)
+		ceiling wad.name_at bytes (at + 12)
+		sectors add (Sector (units bytes at) (units bytes (at + 2)) (r_data.flat_number art wad_file floor) (r_data.flat_number art wad_file ceiling) (wad.i16_at bytes (at + 20)) (wad.i16_at bytes (at + 22)) (wad.i16_at bytes (at + 24)) 0 0 0 (Box 0 0 0 0) [])
+	ret sectors
+
+fn load_sides bytes(buf<u8>):ref art(r_data.Art):ref sector_count(int) -> list<Side>
+	sides(list<Side>) []
+	for i in 0..(bytes.len / 30 - 1)
+		at i * 30
+		top wad.name_at bytes (at + 4)
+		bottom wad.name_at bytes (at + 12)
+		middle wad.name_at bytes (at + 20)
+		sector wad.i16_at bytes (at + 28)
+		sides add (Side (units bytes at) (units bytes (at + 2)) (r_data.texture_number art top) (r_data.texture_number art bottom) (r_data.texture_number art middle) ((sector max 0) min (sector_count - 1)))
+	ret sides
+
+fn side_sector sides(list<Side>):ref side(int) -> int
+	found sides.(side) or ret -1
+	ret found.sector
+
+fn box_of x1(int) y1(int) x2(int) y2(int) -> Box
+	ret Box (y1 max y2) (y1 min y2) (x1 min x2) (x1 max x2)
+
+fn load_lines bytes(buf<u8>):ref corners(list<Corner>):ref sides(list<Side>):ref -> list<Line>
+	lines(list<Line>) []
+	for i in 0..(bytes.len / 14 - 1)
+		at i * 14
+		one wad.u16_at bytes at
+		two wad.u16_at bytes (at + 2)
+		a corners.(one) or next
+		b corners.(two) or next
+		dx b.x - a.x
+		dy b.y - a.y
+		slope ST_VERTICAL
+		if dx != 0
+			if dy == 0
+				slope = ST_HORIZONTAL
+			else
+				slope = ST_POSITIVE if (fixed.div dy dx) > 0 else ST_NEGATIVE
+		side0 wad.i16_at bytes (at + 10)
+		side1 wad.i16_at bytes (at + 12)
+		lines add (Line a.x a.y b.x b.y dx dy (wad.i16_at bytes (at + 4)) (wad.i16_at bytes (at + 6)) (wad.i16_at bytes (at + 8)) side0 side1 (box_of a.x a.y b.x b.y) slope (side_sector sides side0) (side_sector sides side1))
+	ret lines
+
+fn load_segs bytes(buf<u8>):ref corners(list<Corner>):ref sides(list<Side>):ref lines(list<Line>):ref -> list<Seg>
+	segs(list<Seg>) []
+	for i in 0..(bytes.len / 12 - 1)
+		at i * 12
+		one wad.u16_at bytes at
+		two wad.u16_at bytes (at + 2)
+		a corners.(one) or next
+		b corners.(two) or next
+		angle fixed.turn (units bytes (at + 4))
+		linedef wad.u16_at bytes (at + 6)
+		line lines.(linedef) or next
+		side wad.i16_at bytes (at + 8)
+		sidedef line.side0 if side == 0 else line.side1
+		other line.side1 if side == 0 else line.side0
+		back -1
+		if line.flags % 8 >= 4
+			back = side_sector sides other
+		segs add (Seg a.x a.y b.x b.y (units bytes (at + 10)) angle sidedef linedef (side_sector sides sidedef) back)
+	ret segs
+
+fn load_box bytes(buf<u8>):ref at(int) -> Box
+	ret Box (units bytes at) (units bytes (at + 2)) (units bytes (at + 4)) (units bytes (at + 6))
+
+fn load_nodes bytes(buf<u8>):ref -> list<Node>
+	nodes(list<Node>) []
+	for i in 0..(bytes.len / 28 - 1)
+		at i * 28
+		nodes add (Node (units bytes at) (units bytes (at + 2)) (units bytes (at + 4)) (units bytes (at + 6)) (load_box bytes (at + 8)) (load_box bytes (at + 16)) (wad.u16_at bytes (at + 24)) (wad.u16_at bytes (at + 26)))
+	ret nodes
+
+// Gives every subsector its sector and every sector its lines, its middle and its blocks.
+fn group_lines level(Level):mut
+	for sub in level.subsectors:mut
+		if :seg level.segs.(sub.firstline)
+			sub.sector = seg.frontsector max 0
+	for i in 0..(level.lines.len - 1)
+		line level.lines.(i) or next
+		front line.frontsector
+		back line.backsector
+		if :sector level.sectors:mut.get_mut front
+			sector.lines add i
+		if back != front
+			if :sector level.sectors:mut.get_mut back
+				sector.lines add i
+	for sector in level.sectors:mut
+		if sector.lines.is_empty
+			next
+		box Box fixed.MININT fixed.MAXINT fixed.MAXINT fixed.MININT
+		for number in sector.lines
+			line level.lines.(number) or next
+			box.top = box.top max line.bbox.top
+			box.bottom = box.bottom min line.bbox.bottom
+			box.left = box.left min line.bbox.left
+			box.right = box.right max line.bbox.right
+		sector.soundx = (box.right + box.left) / 2
+		sector.soundy = (box.top + box.bottom) / 2
+		top (box.top - level.blockorgy + MAXRADIUS).shift_right MAPBLOCKSHIFT
+		bottom (box.bottom - level.blockorgy - MAXRADIUS).shift_right MAPBLOCKSHIFT
+		right (box.right - level.blockorgx + MAXRADIUS).shift_right MAPBLOCKSHIFT
+		left (box.left - level.blockorgx - MAXRADIUS).shift_right MAPBLOCKSHIFT
+		sector.blockbox = Box (top min (level.blockheight - 1)) (bottom max 0) (left max 0) (right min (level.blockwidth - 1))
+
+fn:pub:safe load wad_file(wad.Wad):ref art(r_data.Art):ref map_name(str):ref -> Level
+	head wad.need:pass wad_file map_name
+	if head + 10 >= (wad.lump_count wad_file)
+		fail Error "map" "the map {map_name} is cut short"
+	corners load_corners (wad.data wad_file (head + 4))
+	sectors load_sectors (wad.data wad_file (head + 8)) art wad_file
+	if sectors.is_empty
+		fail Error "map" "the map {map_name} has no sectors"
+	sides load_sides (wad.data wad_file (head + 3)) art sectors.len
+	lines load_lines (wad.data wad_file (head + 2)) corners sides
+	segs load_segs (wad.data wad_file (head + 5)) corners sides lines
+	subsectors(list<Subsector>) []
+	ssectors wad.data wad_file (head + 6)
+	for i in 0..(ssectors.len / 4 - 1)
+		subsectors add (Subsector 0 (wad.u16_at ssectors (i * 4)) (wad.u16_at ssectors (i * 4 + 2)))
+	nodes load_nodes (wad.data wad_file (head + 7))
+	spots(list<Spot>) []
+	things wad.data wad_file (head + 1)
+	for i in 0..(things.len / 10 - 1)
+		at i * 10
+		spots add (Spot (units things at) (units things (at + 2)) (wad.i16_at things (at + 4)) (wad.i16_at things (at + 6)) (wad.i16_at things (at + 8)))
+	blocks wad.data wad_file (head + 10)
+	blockmap(list<int>) []
+	for i in 0..(blocks.len / 2 - 1)
+		blockmap add (wad.i16_at blocks (i * 2))
+	orgx (blockmap.0 or 0) * 65536
+	orgy (blockmap.1 or 0) * 65536
+	width blockmap.2 or 0
+	height blockmap.3 or 0
+	reject wad.data wad_file (head + 9)
+	level Level sectors:own sides:own lines:own subsectors:own segs:own nodes:own spots:own blockmap:own orgx orgy width height reject:own
+	if level.subsectors.is_empty
+		fail Error "map" "the map {map_name} has no subsectors"
+	group_lines level:mut
+	ret level

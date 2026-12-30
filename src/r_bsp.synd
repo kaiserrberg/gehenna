@@ -1,0 +1,224 @@
+// The walk of the tree of the map: the nearest rooms first, until every column of the screen is closed.
+// Ported from r_bsp.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/math
+use src/fixed
+use src/level
+use src/video
+use src/wad
+use src/r_data
+use src/r_state
+use src/r_view
+use src/r_plane
+use src/r_segs
+use src/r_things
+
+// Which two corners of a box are its silhouette, by the place of the eye around it.
+CHECKCOORD:const [3, 0, 2, 1, 3, 0, 2, 0, 3, 1, 2, 0, 0, 0, 0, 0, 2, 0, 2, 1, 0, 0, 0, 0, 3, 1, 3, 0, 0, 0, 0, 0, 2, 0, 3, 1, 2, 1, 3, 1, 2, 1, 3, 0]
+
+
+fn:pub clear frame(r_state.Frame):mut
+	frame.solid.clear
+	frame.solid add (r_state.ClipRange -2147483647 -1)
+	frame.solid add (r_state.ClipRange frame.view.width 2147483647)
+	frame.drawsegs.clear
+
+fn first_of frame(r_state.Frame):ref i(int) -> int
+	range frame.solid.(i) or ret 2147483647
+	ret range.first
+
+fn last_of frame(r_state.Frame):ref i(int) -> int
+	range frame.solid.(i) or ret 2147483647
+	ret range.last
+
+fn set_first frame(r_state.Frame):mut i(int) value(int)
+	if :range frame.solid:mut.get_mut i
+		range.first = value
+
+fn set_last frame(r_state.Frame):mut i(int) value(int)
+	if :range frame.solid:mut.get_mut i
+		range.last = value
+
+// A wall that nothing is seen through: draws what is still open and closes it.
+fn clip_solid frame(r_state.Frame):mut screen(video.Screen):mut map(level.Level):mut art(r_data.Art):ref front(r_state.Front):mut first(int) last(int)
+	start 0
+	while (last_of frame start) < first - 1
+		start += 1
+	if first < (first_of frame start)
+		if last < (first_of frame start) - 1
+			r_segs.store frame:mut screen:mut map:mut art front:mut first last
+			frame.solid:mut.insert:safe start (r_state.ClipRange first last)
+				on_fail _
+					pass
+			ret
+		r_segs.store frame:mut screen:mut map:mut art front:mut first ((first_of frame start) - 1)
+		set_first frame:mut start first
+	if last <= (last_of frame start)
+		ret
+	later start
+	while last >= (first_of frame (later + 1)) - 1
+		r_segs.store frame:mut screen:mut map:mut art front:mut ((last_of frame later) + 1) ((first_of frame (later + 1)) - 1)
+		later += 1
+		if last <= (last_of frame later)
+			set_last frame:mut start (last_of frame later)
+			remove_ranges frame:mut start later
+			ret
+	r_segs.store frame:mut screen:mut map:mut art front:mut ((last_of frame later) + 1) last
+	set_last frame:mut start last
+	remove_ranges frame:mut start later
+
+// Takes out the ranges that the range `start` has grown over.
+fn remove_ranges frame(r_state.Frame):mut start(int) later(int)
+	for _ in (start + 1)..later
+		frame.solid:mut.remove_at:safe (start + 1)
+			on_fail _
+				pass
+
+// A wall that is seen past: draws what is open and leaves it open.
+fn clip_pass frame(r_state.Frame):mut screen(video.Screen):mut map(level.Level):mut art(r_data.Art):ref front(r_state.Front):mut first(int) last(int)
+	start 0
+	while (last_of frame start) < first - 1
+		start += 1
+	if first < (first_of frame start)
+		if last < (first_of frame start) - 1
+			r_segs.store frame:mut screen:mut map:mut art front:mut first last
+			ret
+		r_segs.store frame:mut screen:mut map:mut art front:mut first ((first_of frame start) - 1)
+	if last <= (last_of frame start)
+		ret
+	while last >= (first_of frame (start + 1)) - 1
+		r_segs.store frame:mut screen:mut map:mut art front:mut ((last_of frame start) + 1) ((first_of frame (start + 1)) - 1)
+		start += 1
+		if last <= (last_of frame start)
+			ret
+	r_segs.store frame:mut screen:mut map:mut art front:mut ((last_of frame start) + 1) last
+
+// The columns of a stretch that is seen between the two angles, or an empty stretch.
+fn columns frame(r_state.Frame):ref angle1(int) angle2(int) -> tuple<int, int>
+	clipangle frame.view.clipangle
+	left angle1
+	right angle2
+	span fixed.turn (angle1 - angle2)
+	edge fixed.turn (left + clipangle)
+	if edge > 2 * clipangle
+		// Wholly past the left edge.
+		if edge - 2 * clipangle >= span
+			ret (0, 0)
+		left = clipangle
+	edge = fixed.turn (clipangle - right)
+	if edge > 2 * clipangle
+		if edge - 2 * clipangle >= span
+			ret (0, 0)
+		right = fixed.turn (-clipangle)
+	from (fixed.turn (left + fixed.ANG90)).shift_right fixed.ANGLETOFINESHIFT
+	to (fixed.turn (right + fixed.ANG90)).shift_right fixed.ANGLETOFINESHIFT
+	ret (r_state.at frame.view.viewangletox from, r_state.at frame.view.viewangletox to)
+
+fn add_line frame(r_state.Frame):mut screen(video.Screen):mut map(level.Level):mut art(r_data.Art):ref front(r_state.Front):mut number(int)
+	seg map.segs.(number) or ret
+	angle1 r_view.angle_to frame.view seg.x1 seg.y1
+	angle2 r_view.angle_to frame.view seg.x2 seg.y2
+	// Seen from behind.
+	if (fixed.turn (angle1 - angle2)) >= fixed.ANG180
+		ret
+	front.seg = number
+	front.angle1 = angle1
+	front.backsector = seg.backsector
+	x1, x2 columns frame (fixed.turn (angle1 - frame.view.angle)) (fixed.turn (angle2 - frame.view.angle))
+	if x1 == x2
+		ret
+	isSolid front.backsector < 0
+	if !isSolid
+		behind map.sectors.(front.backsector) or ret
+		ahead map.sectors.(front.frontsector) or ret
+		if behind.ceilingheight <= ahead.floorheight or behind.floorheight >= ahead.ceilingheight
+			// A shut door.
+			isSolid = true
+		elif behind.ceilingheight == ahead.ceilingheight and behind.floorheight == ahead.floorheight
+			if behind.ceilingpic == ahead.ceilingpic and behind.floorpic == ahead.floorpic and behind.lightlevel == ahead.lightlevel
+				side map.sides.(seg.sidedef) or ret
+				// Nothing to see: the line only marks a place.
+				if side.midtexture == 0
+					ret
+	if isSolid
+		clip_solid frame:mut screen:mut map:mut art front:mut x1 (x2 - 1)
+	else
+		clip_pass frame:mut screen:mut map:mut art front:mut x1 (x2 - 1)
+
+fn corner box(level.Box):ref i(int) -> int
+	if i == 0
+		ret box.top
+	if i == 1
+		ret box.bottom
+	if i == 2
+		ret box.left
+	ret box.right
+
+// Can anything inside the box still be seen?
+fn is_open frame(r_state.Frame):ref box(level.Box):ref -> bool
+	view_x frame.view.x
+	view_y frame.view.y
+	column 2
+	if view_x <= box.left
+		column = 0
+	elif view_x < box.right
+		column = 1
+	row 2
+	if view_y >= box.top
+		row = 0
+	elif view_y > box.bottom
+		row = 1
+	place row * 4 + column
+	// The eye is inside.
+	if place == 5
+		ret true
+	x1 corner box (CHECKCOORD.(place * 4) or 0)
+	y1 corner box (CHECKCOORD.(place * 4 + 1) or 0)
+	x2 corner box (CHECKCOORD.(place * 4 + 2) or 0)
+	y2 corner box (CHECKCOORD.(place * 4 + 3) or 0)
+	angle1 fixed.turn ((r_view.angle_to frame.view x1 y1) - frame.view.angle)
+	angle2 fixed.turn ((r_view.angle_to frame.view x2 y2) - frame.view.angle)
+	if (fixed.turn (angle1 - angle2)) >= fixed.ANG180
+		ret true
+	from, to columns frame angle1 angle2
+	if from == to
+		ret false
+	last to - 1
+	start 0
+	while (last_of frame start) < last
+		start += 1
+	ret !(from >= (first_of frame start) and last <= (last_of frame start))
+
+fn subsector frame(r_state.Frame):mut screen(video.Screen):mut map(level.Level):mut art(r_data.Art):ref wad_file(wad.Wad):ref defs(list<r_things.SpriteDef>):ref number(int)
+	sub map.subsectors.(number) or ret
+	first sub.firstline
+	count sub.numlines
+	sector sub.sector
+	ahead map.sectors.(sector) or ret
+	front r_state.Front
+	front.frontsector = sector
+	lightlevel ahead.lightlevel
+	if ahead.floorheight < frame.view.z
+		front.floorplane = r_plane.find frame:mut ahead.floorheight ahead.floorpic ahead.lightlevel art.skyflat
+	if ahead.ceilingheight > frame.view.z or ahead.ceilingpic == art.skyflat
+		front.ceilingplane = r_plane.find frame:mut ahead.ceilingheight ahead.ceilingpic ahead.lightlevel art.skyflat
+	r_things.add_sector frame:mut wad_file defs sector lightlevel
+	for i in first..(first + count - 1)
+		add_line frame:mut screen:mut map:mut art front:mut i
+
+fn:pub walk frame(r_state.Frame):mut screen(video.Screen):mut map(level.Level):mut art(r_data.Art):ref wad_file(wad.Wad):ref defs(list<r_things.SpriteDef>):ref number(int) depth(int)
+	if number >= level.NF_SUBSECTOR or number < 0
+		subsector frame:mut screen:mut map:mut art wad_file defs ((number - level.NF_SUBSECTOR) max 0)
+		ret
+	// A broken tree must not turn the walk in a circle.
+	if depth > 256
+		ret
+	node map.nodes.(number) or ret
+	side r_view.point_on_side frame.view.x frame.view.y node
+	near node.child0 if side == 0 else node.child1
+	far node.child1 if side == 0 else node.child0
+	box level.Box node.box0.top node.box0.bottom node.box0.left node.box0.right
+	if side == 0
+		box = level.Box node.box1.top node.box1.bottom node.box1.left node.box1.right
+	walk frame:mut screen:mut map:mut art wad_file defs near (depth + 1)
+	if is_open frame box
+		walk frame:mut screen:mut map:mut art wad_file defs far (depth + 1)

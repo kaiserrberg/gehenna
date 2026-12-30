@@ -1,0 +1,852 @@
+// What moves and changes in a level: doors, lifts, floors, ceilings, stairs, lights, teleporters.
+// Ported from p_spec.c, p_floor.c, p_doors.c, p_plats.c, p_ceilng.c, p_lights.c and p_telept.c,
+// Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/mem
+use std/math
+use src/fixed
+use src/level
+use src/info
+use src/sim
+use src/r_data
+use src/p_mobj
+use src/p_map
+
+DOOR_NORMAL:const:pub 0
+DOOR_CLOSE30:const:pub 1
+DOOR_CLOSE:const:pub 2
+DOOR_OPEN:const:pub 3
+DOOR_RAISE_LATER:const:pub 4
+DOOR_BLAZE_RAISE:const:pub 5
+DOOR_BLAZE_OPEN:const:pub 6
+DOOR_BLAZE_CLOSE:const:pub 7
+
+FLOOR_LOWER:const:pub 0
+FLOOR_LOWEST:const:pub 1
+FLOOR_TURBO_LOWER:const:pub 2
+FLOOR_RAISE:const:pub 3
+FLOOR_NEAREST:const:pub 4
+FLOOR_TEXTURE:const:pub 5
+FLOOR_LOWER_CHANGE:const:pub 6
+FLOOR_RAISE24:const:pub 7
+FLOOR_RAISE24_CHANGE:const:pub 8
+FLOOR_CRUSH:const:pub 9
+FLOOR_TURBO_RAISE:const:pub 10
+FLOOR_DONUT:const:pub 11
+FLOOR_RAISE512:const:pub 12
+
+PLAT_PERPETUAL:const:pub 0
+PLAT_LIFT:const:pub 1
+PLAT_RAISE_CHANGE:const:pub 2
+PLAT_NEAREST_CHANGE:const:pub 3
+PLAT_BLAZE_LIFT:const:pub 4
+
+PLAT_UP:const 0
+PLAT_DOWN:const 1
+PLAT_WAITING:const 2
+PLAT_STASIS:const 3
+
+CEIL_LOWER_FLOOR:const:pub 0
+CEIL_HIGHEST:const:pub 1
+CEIL_CRUSH:const:pub 2
+CEIL_CRUSH_RAISE:const:pub 3
+CEIL_FAST_CRUSH:const:pub 4
+CEIL_SILENT_CRUSH:const:pub 5
+
+MOVED:const 0
+CRUSHED:const 1
+ARRIVED:const 2
+
+PLANE_SPEED:const 65536
+DOOR_SPEED:const 131072
+DOOR_WAIT:const 150
+EIGHT:const 524288
+LIGHT_STEP:const 8
+
+// The switches of the walls: the texture before and the one after.
+SWITCH_NAMES:const "BRCOM BRN1 BRN2 BRNGN BROWN COMM COMP DIRT EXIT GRAY GRAY1 METAL PIPE SLAD STARG STON1 STON2 STONE STRTN BLUE CMT GARG GSTON HOT LION SATYR SKIN VINE WOOD PANEL ROCK MET2 WDMET BRIK MOD1 ZIM STON6 TEK MARB SKULL"
+
+fn:pub switch_textures art(r_data.Art):ref -> list<int>
+	pairs(list<int>) []
+	for name in (SWITCH_NAMES.split " ")
+		before r_data.texture_number art "SW1{name}"
+		after r_data.texture_number art "SW2{name}"
+		if before > 0 and after > 0
+			pairs add before
+			pairs add after
+	ret pairs
+
+// The sector on the other side of a line, -1 for a wall.
+fn across w(sim.World):ref number(int) sector(int) -> int
+	line sim.line w number
+	if (math.bit_and line.flags level.ML_TWOSIDED) == 0
+		ret -1
+	if line.frontsector == sector
+		ret line.backsector
+	ret line.frontsector
+
+fn neighbours w(sim.World):ref sector(int) -> list<int>
+	found(list<int>) []
+	own w.map.sectors.(sector) or ret found
+	for number in own.lines
+		other across w number sector
+		if other >= 0
+			found add other
+	ret found
+
+fn lowest_floor w(sim.World):ref sector(int) -> int
+	height sim.floor_of w sector
+	for other in (neighbours w sector)
+		height = height min (sim.floor_of w other)
+	ret height
+
+fn highest_floor w(sim.World):ref sector(int) -> int
+	height -500 * fixed.FRACUNIT
+	for other in (neighbours w sector)
+		height = height max (sim.floor_of w other)
+	ret height
+
+// The lowest of the neighbouring floors above `from`, or `from` itself.
+fn next_floor w(sim.World):ref sector(int) from(int) -> int
+	best fixed.MAXINT
+	for other in (neighbours w sector)
+		height sim.floor_of w other
+		if height > from
+			best = best min height
+	ret from if best == fixed.MAXINT else best
+
+fn lowest_ceiling w(sim.World):ref sector(int) -> int
+	height fixed.MAXINT
+	for other in (neighbours w sector)
+		height = height min (sim.ceiling_of w other)
+	ret height
+
+fn highest_ceiling w(sim.World):ref sector(int) -> int
+	height 0
+	for other in (neighbours w sector)
+		height = height max (sim.ceiling_of w other)
+	ret height
+
+fn:pub light_of w(sim.World):ref sector(int) -> int
+	found w.map.sectors.(sector) or ret 0
+	ret found.lightlevel
+
+fn darkest w(sim.World):ref sector(int) limit(int) -> int
+	light limit
+	for other in (neighbours w sector)
+		light = light min (light_of w other)
+	ret light
+
+fn:pub tagged w(sim.World):ref tag(int) -> list<int>
+	found(list<int>) []
+	for i in 0..(w.map.sectors.len - 1)
+		if :sector w.map.sectors.(i)
+			if sector.tag == tag
+				found add i
+	ret found
+
+fn:pub set_floor w(sim.World):mut sector(int) height(int)
+	if :found w.map.sectors:mut.get_mut sector
+		found.floorheight = height
+
+fn:pub set_ceiling w(sim.World):mut sector(int) height(int)
+	if :found w.map.sectors:mut.get_mut sector
+		found.ceilingheight = height
+
+fn:pub set_light w(sim.World):mut sector(int) light(int)
+	if :found w.map.sectors:mut.get_mut sector
+		found.lightlevel = light
+
+fn:pub set_special w(sim.World):mut sector(int) special(int)
+	if :found w.map.sectors:mut.get_mut sector
+		found.special = special
+
+fn:pub set_floorpic w(sim.World):mut sector(int) picture(int)
+	if :found w.map.sectors:mut.get_mut sector
+		found.floorpic = picture
+
+fn floorpic_of w(sim.World):ref sector(int) -> int
+	found w.map.sectors.(sector) or ret 0
+	ret found.floorpic
+
+// Whether a door or a floor already works on the sector.
+fn:pub busy w(sim.World):ref sector(int) -> bool
+	found w.specialdata.(sector) or ret false
+	ret w.movers has found
+
+fn add_mover w(sim.World):mut state(sim.Mover) owns(bool)
+	sector state.sector
+	id w.movers:mut add state
+	w.thinkers add (sim.Thinker ismover: true mover: id)
+	if owns
+		if :slot w.specialdata:mut.get_mut sector
+			slot = id
+
+fn remove_mover w(sim.World):mut id(mem.Id<sim.Mover>)
+	_ w.movers:mut remove id
+
+// Moves the floor or the ceiling of a sector towards `dest`; what does not fit is crushed or stops it.
+fn move_plane w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) sector(int) speed(int) dest(int) crush(bool) roof(bool) direction(int) -> int
+	last sim.floor_of w sector
+	if roof
+		last = sim.ceiling_of w sector
+	next_height last + speed * direction
+	arrives next_height > dest if direction > 0 else next_height < dest
+	if arrives
+		next_height = dest
+	put_plane w:mut sector roof next_height
+	blocked p_map.change_sector w:mut acts sector crush
+	// A rising ceiling is never held back.
+	if roof and direction > 0 and !arrives
+		ret MOVED
+	if !blocked
+		ret ARRIVED if arrives else MOVED
+	if arrives
+		put_plane w:mut sector roof last
+		_ p_map.change_sector w:mut acts sector crush
+		ret ARRIVED
+	// A crusher keeps going; a rising floor or a falling ceiling holds its ground.
+	keeps crush and (roof or direction > 0)
+	if !keeps
+		put_plane w:mut sector roof last
+		_ p_map.change_sector w:mut acts sector crush
+	ret CRUSHED
+
+fn put_plane w(sim.World):mut sector(int) roof(bool) height(int)
+	if roof
+		set_ceiling w:mut sector height
+	else
+		set_floor w:mut sector height
+
+fn think_door w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mover>)
+	door sim.mover w id
+	sector door.sector
+	variant door.variant
+	if door.direction == 0 or door.direction == 2
+		door.count -= 1
+		if door.count != 0
+			sim.save_mover w:mut id door
+			ret
+		if door.direction == 2
+			if variant == DOOR_RAISE_LATER
+				door.direction = 1
+				door.variant = DOOR_NORMAL
+				sim.sector_sound w:mut info.SFX_DOROPN sector
+		elif variant == DOOR_BLAZE_RAISE
+			door.direction = -1
+			sim.sector_sound w:mut info.SFX_BDCLS sector
+		elif variant == DOOR_NORMAL
+			door.direction = -1
+			sim.sector_sound w:mut info.SFX_DORCLS sector
+		elif variant == DOOR_CLOSE30
+			door.direction = 1
+			sim.sector_sound w:mut info.SFX_DOROPN sector
+		sim.save_mover w:mut id door
+		ret
+	if door.direction == -1
+		result move_plane w:mut acts sector door.speed (sim.floor_of w sector) false true -1
+		if result == ARRIVED
+			if variant == DOOR_BLAZE_RAISE or variant == DOOR_BLAZE_CLOSE
+				sim.sector_sound w:mut info.SFX_BDCLS sector
+				remove_mover w:mut id
+			elif variant == DOOR_NORMAL or variant == DOOR_CLOSE
+				remove_mover w:mut id
+			elif variant == DOOR_CLOSE30
+				door.direction = 0
+				door.count = sim.TICRATE * 30
+				sim.save_mover w:mut id door
+		elif result == CRUSHED and variant != DOOR_BLAZE_CLOSE and variant != DOOR_CLOSE
+			door.direction = 1
+			sim.save_mover w:mut id door
+			sim.sector_sound w:mut info.SFX_DOROPN sector
+		ret
+	result move_plane w:mut acts sector door.speed door.high false true 1
+	if result != ARRIVED
+		ret
+	if variant == DOOR_BLAZE_RAISE or variant == DOOR_NORMAL
+		door.direction = 0
+		door.count = door.wait
+		sim.save_mover w:mut id door
+	elif variant == DOOR_CLOSE30 or variant == DOOR_BLAZE_OPEN or variant == DOOR_OPEN
+		remove_mover w:mut id
+
+fn think_plat w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mover>)
+	plat sim.mover w id
+	sector plat.sector
+	changes plat.variant == PLAT_RAISE_CHANGE or plat.variant == PLAT_NEAREST_CHANGE
+	if plat.status == PLAT_UP
+		result move_plane w:mut acts sector plat.speed plat.high plat.crush false 1
+		if changes and (math.bit_and w.leveltime 7) == 0
+			sim.sector_sound w:mut info.SFX_STNMOV sector
+		if result == CRUSHED and !plat.crush
+			plat.count = plat.wait
+			plat.status = PLAT_DOWN
+			sim.save_mover w:mut id plat
+			sim.sector_sound w:mut info.SFX_PSTART sector
+		elif result == ARRIVED
+			plat.count = plat.wait
+			plat.status = PLAT_WAITING
+			sim.save_mover w:mut id plat
+			sim.sector_sound w:mut info.SFX_PSTOP sector
+			if changes or plat.variant == PLAT_LIFT or plat.variant == PLAT_BLAZE_LIFT
+				remove_mover w:mut id
+	elif plat.status == PLAT_DOWN
+		if (move_plane w:mut acts sector plat.speed plat.low false false -1) == ARRIVED
+			plat.count = plat.wait
+			plat.status = PLAT_WAITING
+			sim.save_mover w:mut id plat
+			sim.sector_sound w:mut info.SFX_PSTOP sector
+	elif plat.status == PLAT_WAITING
+		plat.count -= 1
+		if plat.count == 0
+			plat.status = PLAT_UP if (sim.floor_of w sector) == plat.low else PLAT_DOWN
+			sim.sector_sound w:mut info.SFX_PSTART sector
+		sim.save_mover w:mut id plat
+
+fn think_ceiling w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mover>)
+	roof sim.mover w id
+	sector roof.sector
+	variant roof.variant
+	if roof.direction == 0
+		ret
+	rising roof.direction > 0
+	result move_plane w:mut acts sector roof.speed (roof.high if rising else roof.low) (!rising and roof.crush) true roof.direction
+	if (math.bit_and w.leveltime 7) == 0 and variant != CEIL_SILENT_CRUSH
+		sim.sector_sound w:mut info.SFX_STNMOV sector
+	if result == ARRIVED
+		if variant == CEIL_SILENT_CRUSH
+			sim.sector_sound w:mut info.SFX_PSTOP sector
+		if rising
+			if variant == CEIL_HIGHEST
+				remove_mover w:mut id
+				ret
+			if variant == CEIL_SILENT_CRUSH or variant == CEIL_FAST_CRUSH or variant == CEIL_CRUSH_RAISE
+				roof.direction = -1
+				sim.save_mover w:mut id roof
+			ret
+		if variant == CEIL_CRUSH or variant == CEIL_LOWER_FLOOR
+			remove_mover w:mut id
+			ret
+		if variant == CEIL_SILENT_CRUSH or variant == CEIL_CRUSH_RAISE
+			roof.speed = PLANE_SPEED
+		roof.direction = 1
+		sim.save_mover w:mut id roof
+	elif result == CRUSHED and !rising
+		if variant == CEIL_SILENT_CRUSH or variant == CEIL_CRUSH_RAISE or variant == CEIL_CRUSH
+			roof.speed = PLANE_SPEED / 8
+			sim.save_mover w:mut id roof
+
+fn think_floor w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mover>)
+	floor sim.mover w id
+	sector floor.sector
+	result move_plane w:mut acts sector floor.speed floor.high floor.crush false floor.direction
+	if (math.bit_and w.leveltime 7) == 0
+		sim.sector_sound w:mut info.SFX_STNMOV sector
+	if result != ARRIVED
+		ret
+	changes (floor.direction == 1 and floor.variant == FLOOR_DONUT) or (floor.direction == -1 and floor.variant == FLOOR_LOWER_CHANGE)
+	if changes
+		set_special w:mut sector floor.newspecial
+		set_floorpic w:mut sector floor.texture
+	remove_mover w:mut id
+	sim.sector_sound w:mut info.SFX_PSTOP sector
+
+// Lights that flicker, flash, blink and glow.
+fn think_light w(sim.World):mut id(mem.Id<sim.Mover>)
+	light sim.mover w id
+	sector light.sector
+	now light_of w sector
+	if light.kind == sim.MV_GLOW
+		level_now now + LIGHT_STEP * light.direction
+		if (light.direction < 0 and level_now <= light.low) or (light.direction > 0 and level_now >= light.high)
+			level_now = now
+			light.direction = -light.direction
+			sim.save_mover w:mut id light
+		set_light w:mut sector level_now
+		ret
+	light.count -= 1
+	if light.count != 0
+		sim.save_mover w:mut id light
+		ret
+	if light.kind == sim.MV_FLICKER
+		amount (math.bit_and (sim.random w:mut) 3) * 16
+		set_light w:mut sector (light.low if now - amount < light.low else light.high - amount)
+		light.count = 4
+	elif light.kind == sim.MV_FLASH
+		if now == light.high
+			set_light w:mut sector light.low
+			light.count = (math.bit_and (sim.random w:mut) light.status) + 1
+		else
+			set_light w:mut sector light.high
+			light.count = (math.bit_and (sim.random w:mut) light.wait) + 1
+	elif now == light.low
+		set_light w:mut sector light.high
+		light.count = light.status
+	else
+		set_light w:mut sector light.low
+		light.count = light.wait
+	sim.save_mover w:mut id light
+
+fn:pub think_mover w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mover>)
+	kind (sim.mover w id).kind
+	if kind == sim.MV_DOOR
+		think_door w:mut acts id
+	elif kind == sim.MV_PLAT
+		think_plat w:mut acts id
+	elif kind == sim.MV_CEILING
+		think_ceiling w:mut acts id
+	elif kind == sim.MV_FLOOR
+		think_floor w:mut acts id
+	elif kind != 0
+		think_light w:mut id
+
+fn:pub do_door w(sim.World):mut tag(int) variant(int) -> bool
+	started false
+	for sector in (tagged w tag)
+		if busy w sector
+			next
+		started = true
+		door sim.Mover kind: sim.MV_DOOR sector: sector variant: variant wait: DOOR_WAIT speed: DOOR_SPEED
+		if variant == DOOR_BLAZE_CLOSE or variant == DOOR_CLOSE
+			door.high = (lowest_ceiling w sector) - 4 * fixed.FRACUNIT
+			door.direction = -1
+			if variant == DOOR_BLAZE_CLOSE
+				door.speed = DOOR_SPEED * 4
+				sim.sector_sound w:mut info.SFX_BDCLS sector
+			else
+				sim.sector_sound w:mut info.SFX_DORCLS sector
+		elif variant == DOOR_CLOSE30
+			door.high = sim.ceiling_of w sector
+			door.direction = -1
+			sim.sector_sound w:mut info.SFX_DORCLS sector
+		else
+			door.direction = 1
+			door.high = (lowest_ceiling w sector) - 4 * fixed.FRACUNIT
+			fast variant == DOOR_BLAZE_RAISE or variant == DOOR_BLAZE_OPEN
+			if fast
+				door.speed = DOOR_SPEED * 4
+			if door.high != (sim.ceiling_of w sector)
+				sim.sector_sound w:mut (info.SFX_BDOPN if fast else info.SFX_DOROPN) sector
+		add_mover w:mut door true
+	ret started
+
+fn has_key w(sim.World):ref card(int) skull(int) -> bool
+	ret (sim.at w.player.cards card) != 0 or (sim.at w.player.cards skull) != 0
+
+// The key a locked line or door asks for; false, with a message, when the player lacks it.
+fn:pub unlocks w(sim.World):mut special(int) thing(mem.Id<sim.Mobj>) -> bool
+	card -1
+	name ""
+	match special
+		26, 32, 99, 133 -> card, name = (sim.IT_BLUECARD, "blue")
+		27, 34, 136, 137 -> card, name = (sim.IT_YELLOWCARD, "yellow")
+		28, 33, 134, 135 -> card, name = (sim.IT_REDCARD, "red")
+		_ -> card = -1
+	if card < 0
+		ret true
+	if !(sim.body w thing).isplayer
+		ret false
+	if has_key w card (card + 3)
+		ret true
+	sim.say w:mut "You need the {name} key"
+	sim.local_sound w:mut info.SFX_OOF
+	ret false
+
+// A door opened by walking up to it: the sector behind the line.
+fn:pub vertical_door w(sim.World):mut number(int) thing(mem.Id<sim.Mobj>)
+	line sim.line w number
+	if !(unlocks w:mut line.special thing)
+		ret
+	sector line.backsector
+	if sector < 0
+		ret
+	raising line.special == 1 or line.special == 26 or line.special == 27 or line.special == 28 or line.special == 117
+	if busy w sector
+		found w.specialdata.(sector) or ret
+		id found
+		door sim.mover w id
+		if raising
+			if door.direction == -1
+				door.direction = 1
+			else
+				if !(sim.body w thing).isplayer
+					ret
+				door.direction = -1
+			sim.save_mover w:mut id door
+			ret
+		// Any other line starts a second door on the same sector, as in the original.
+	special line.special
+	sim.sector_sound w:mut (info.SFX_BDOPN if special == 117 or special == 118 else info.SFX_DOROPN) sector
+	door sim.Mover kind: sim.MV_DOOR sector: sector direction: 1 speed: DOOR_SPEED wait: DOOR_WAIT
+	door.variant = DOOR_NORMAL
+	once false
+	if special >= 31 and special <= 34
+		door.variant = DOOR_OPEN
+		once = true
+	elif special == 117
+		door.variant = DOOR_BLAZE_RAISE
+		door.speed = DOOR_SPEED * 4
+	elif special == 118
+		door.variant = DOOR_BLAZE_OPEN
+		door.speed = DOOR_SPEED * 4
+		once = true
+	if once
+		if :found w.map.lines:mut.get_mut number
+			found.special = 0
+	door.high = (lowest_ceiling w sector) - 4 * fixed.FRACUNIT
+	add_mover w:mut door true
+
+// Sectors that close half a minute in, or open five minutes in.
+fn spawn_timed_door w(sim.World):mut sector(int) later(bool)
+	door sim.Mover kind: sim.MV_DOOR sector: sector speed: DOOR_SPEED
+	set_special w:mut sector 0
+	if later
+		door.direction = 2
+		door.variant = DOOR_RAISE_LATER
+		door.high = (lowest_ceiling w sector) - 4 * fixed.FRACUNIT
+		door.wait = DOOR_WAIT
+		door.count = 5 * 60 * sim.TICRATE
+	else
+		door.variant = DOOR_NORMAL
+		door.count = 30 * sim.TICRATE
+	add_mover w:mut door true
+
+fn movers_of w(sim.World):ref kind(int) tag(int) -> list<mem.Id<sim.Mover>>
+	found(list<mem.Id<sim.Mover>>) []
+	for id, one in w.movers
+		if one.kind == kind and one.tag == tag
+			found add id
+	ret found
+
+fn:pub do_plat w(sim.World):mut number(int) variant(int) amount(int) -> bool
+	line sim.line w number
+	if variant == PLAT_PERPETUAL
+		for id in (movers_of w sim.MV_PLAT line.tag)
+			plat sim.mover w id
+			if plat.status == PLAT_STASIS
+				plat.status = plat.oldstatus
+				sim.save_mover w:mut id plat
+	started false
+	for sector in (tagged w line.tag)
+		if busy w sector
+			next
+		started = true
+		plat sim.Mover kind: sim.MV_PLAT sector: sector variant: variant tag: line.tag
+		floor sim.floor_of w sector
+		if variant == PLAT_NEAREST_CHANGE or variant == PLAT_RAISE_CHANGE
+			plat.speed = PLANE_SPEED / 2
+			set_floorpic w:mut sector (floorpic_of w line.frontsector)
+			plat.status = PLAT_UP
+			if variant == PLAT_NEAREST_CHANGE
+				plat.high = next_floor w sector floor
+				set_special w:mut sector 0
+			else
+				plat.high = floor + amount * fixed.FRACUNIT
+			sim.sector_sound w:mut info.SFX_STNMOV sector
+		elif variant == PLAT_PERPETUAL
+			plat.speed = PLANE_SPEED
+			plat.low = (lowest_floor w sector) min floor
+			plat.high = (highest_floor w sector) max floor
+			plat.wait = sim.TICRATE * 3
+			plat.status = math.bit_and (sim.random w:mut) 1
+			sim.sector_sound w:mut info.SFX_PSTART sector
+		else
+			plat.speed = PLANE_SPEED * (4 if variant == PLAT_LIFT else 8)
+			plat.low = (lowest_floor w sector) min floor
+			plat.high = floor
+			plat.wait = sim.TICRATE * 3
+			plat.status = PLAT_DOWN
+			sim.sector_sound w:mut info.SFX_PSTART sector
+		add_mover w:mut plat true
+	ret started
+
+fn:pub stop_plat w(sim.World):mut tag(int)
+	for id in (movers_of w sim.MV_PLAT tag)
+		plat sim.mover w id
+		if plat.status != PLAT_STASIS
+			plat.oldstatus = plat.status
+			plat.status = PLAT_STASIS
+			sim.save_mover w:mut id plat
+
+fn:pub do_ceiling w(sim.World):mut tag(int) variant(int) -> bool
+	if variant == CEIL_FAST_CRUSH or variant == CEIL_SILENT_CRUSH or variant == CEIL_CRUSH_RAISE
+		for id in (movers_of w sim.MV_CEILING tag)
+			roof sim.mover w id
+			if roof.direction == 0
+				roof.direction = roof.olddirection
+				sim.save_mover w:mut id roof
+	started false
+	for sector in (tagged w tag)
+		if busy w sector
+			next
+		started = true
+		roof sim.Mover kind: sim.MV_CEILING sector: sector variant: variant tag: tag
+		if variant == CEIL_FAST_CRUSH
+			roof.crush = true
+			roof.high = sim.ceiling_of w sector
+			roof.low = (sim.floor_of w sector) + EIGHT
+			roof.direction = -1
+			roof.speed = PLANE_SPEED * 2
+		elif variant == CEIL_HIGHEST
+			roof.high = highest_ceiling w sector
+			roof.direction = 1
+			roof.speed = PLANE_SPEED
+		else
+			if variant == CEIL_SILENT_CRUSH or variant == CEIL_CRUSH_RAISE
+				roof.crush = true
+				roof.high = sim.ceiling_of w sector
+			roof.low = sim.floor_of w sector
+			if variant != CEIL_LOWER_FLOOR
+				roof.low += EIGHT
+			roof.direction = -1
+			roof.speed = PLANE_SPEED
+		add_mover w:mut roof true
+	ret started
+
+fn:pub stop_crush w(sim.World):mut tag(int)
+	for id in (movers_of w sim.MV_CEILING tag)
+		roof sim.mover w id
+		if roof.direction != 0
+			roof.olddirection = roof.direction
+			roof.direction = 0
+			sim.save_mover w:mut id roof
+
+// The lowest of the lower textures around the sector, for a floor that rises by that much.
+fn shortest_texture w(sim.World):ref sector(int) -> int
+	best fixed.MAXINT
+	own w.map.sectors.(sector) or ret 0
+	for number in own.lines
+		line sim.line w number
+		if (math.bit_and line.flags level.ML_TWOSIDED) == 0
+			next
+		for side_number in [line.side0, line.side1]
+			side w.map.sides.(side_number) or next
+			if side.bottomtexture > 0
+				height w.textureheights.(side.bottomtexture) or next
+				best = best min (height * fixed.FRACUNIT)
+	ret 0 if best == fixed.MAXINT else best
+
+fn:pub do_floor w(sim.World):mut number(int) variant(int) -> bool
+	line sim.line w number
+	ret do_floor_tagged w:mut line.tag variant line.frontsector
+
+// `front` is the sector whose look one kind of floor takes, -1 when no line asked.
+fn:pub do_floor_tagged w(sim.World):mut tag(int) variant(int) front(int) -> bool
+	started false
+	for sector in (tagged w tag)
+		if busy w sector
+			next
+		started = true
+		floor sim.Mover kind: sim.MV_FLOOR sector: sector variant: variant speed: PLANE_SPEED direction: 1
+		height sim.floor_of w sector
+		if variant == FLOOR_LOWER
+			floor.direction = -1
+			floor.high = highest_floor w sector
+		elif variant == FLOOR_LOWEST
+			floor.direction = -1
+			floor.high = lowest_floor w sector
+		elif variant == FLOOR_TURBO_LOWER
+			floor.direction = -1
+			floor.speed = PLANE_SPEED * 4
+			floor.high = highest_floor w sector
+			if floor.high != height
+				floor.high += EIGHT
+		elif variant == FLOOR_RAISE or variant == FLOOR_CRUSH
+			floor.crush = variant == FLOOR_CRUSH
+			floor.high = (lowest_ceiling w sector) min (sim.ceiling_of w sector)
+			if variant == FLOOR_CRUSH
+				floor.high -= EIGHT
+		elif variant == FLOOR_TURBO_RAISE
+			floor.speed = PLANE_SPEED * 4
+			floor.high = next_floor w sector height
+		elif variant == FLOOR_NEAREST
+			floor.high = next_floor w sector height
+		elif variant == FLOOR_RAISE24
+			floor.high = height + 24 * fixed.FRACUNIT
+		elif variant == FLOOR_RAISE512
+			floor.high = height + 512 * fixed.FRACUNIT
+		elif variant == FLOOR_RAISE24_CHANGE
+			floor.high = height + 24 * fixed.FRACUNIT
+			set_floorpic w:mut sector (floorpic_of w front)
+			set_special w:mut sector (sim.special_of w front)
+		elif variant == FLOOR_TEXTURE
+			floor.high = height + (shortest_texture w sector)
+		elif variant == FLOOR_LOWER_CHANGE
+			floor.direction = -1
+			floor.high = lowest_floor w sector
+			floor.texture = floorpic_of w sector
+			// Takes the look of the neighbour that already is at that height.
+			for other in (neighbours w sector)
+				if (sim.floor_of w other) == floor.high
+					floor.texture = floorpic_of w other
+					floor.newspecial = sim.special_of w other
+					break
+		add_mover w:mut floor true
+	ret started
+
+// A flight of steps: each next sector with the same floor rises one step higher.
+fn:pub build_stairs w(sim.World):mut tag(int) turbo(bool) -> bool
+	started false
+	speed PLANE_SPEED * 4 if turbo else PLANE_SPEED / 4
+	rise 16 * fixed.FRACUNIT if turbo else EIGHT
+	for first in (tagged w tag)
+		if busy w first
+			next
+		started = true
+		sector first
+		height (sim.floor_of w sector) + rise
+		add_mover w:mut (sim.Mover kind: sim.MV_FLOOR sector: sector speed: speed direction: 1 high: height) true
+		picture floorpic_of w sector
+		for _ in 1..(w.map.sectors.len)
+			grew false
+			own w.map.sectors.(sector) or break
+			lines own.lines clone
+			for number in lines
+				line sim.line w number
+				if (math.bit_and line.flags level.ML_TWOSIDED) == 0 or line.frontsector != sector
+					next
+				step line.backsector
+				if step < 0 or (floorpic_of w step) != picture
+					next
+				height += rise
+				if busy w step
+					next
+				sector = step
+				add_mover w:mut (sim.Mover kind: sim.MV_FLOOR sector: sector speed: speed direction: 1 high: height) true
+				grew = true
+				break
+			if !grew
+				break
+	ret started
+
+// A ring sinks to the floor outside it while the pillar in its middle rises to meet it.
+fn:pub do_donut w(sim.World):mut tag(int) -> bool
+	started false
+	for hole in (tagged w tag)
+		if busy w hole
+			next
+		started = true
+		own w.map.sectors.(hole) or next
+		first own.lines.first or next
+		ring across w first hole
+		if ring < 0
+			next
+		around w.map.sectors.(ring) or next
+		lines around.lines clone
+		for number in lines
+			line sim.line w number
+			outside line.backsector
+			if outside < 0 or outside == hole
+				next
+			height sim.floor_of w outside
+			add_mover w:mut (sim.Mover kind: sim.MV_FLOOR sector: ring variant: FLOOR_DONUT speed: (PLANE_SPEED / 2) direction: 1 texture: (floorpic_of w outside) high: height) true
+			add_mover w:mut (sim.Mover kind: sim.MV_FLOOR sector: hole variant: FLOOR_LOWER speed: (PLANE_SPEED / 2) direction: -1 high: height) true
+			break
+	ret started
+
+fn spawn_strobe w(sim.World):mut sector(int) dark(int) together(bool)
+	bright light_of w sector
+	low darkest w sector bright
+	if low == bright
+		low = 0
+	light sim.Mover kind: sim.MV_STROBE sector: sector wait: dark status: 5 high: bright low: low
+	set_special w:mut sector 0
+	light.count = 1
+	if !together
+		light.count = (math.bit_and (sim.random w:mut) 7) + 1
+	add_mover w:mut light false
+
+fn:pub start_strobes w(sim.World):mut tag(int)
+	for sector in (tagged w tag)
+		if !(busy w sector)
+			spawn_strobe w:mut sector 35 false
+
+fn:pub lights_off w(sim.World):mut tag(int)
+	for sector in (tagged w tag)
+		set_light w:mut sector (darkest w sector (light_of w sector))
+
+// `bright` 0 takes the brightest of the neighbours.
+fn:pub lights_on w(sim.World):mut tag(int) bright(int)
+	light bright
+	for sector in (tagged w tag)
+		if light == 0
+			for other in (neighbours w sector)
+				light = light max (light_of w other)
+		set_light w:mut sector light
+
+// What the sectors of a fresh level start doing.
+fn:pub spawn_specials w(sim.World):mut
+	for i in 0..(w.map.sectors.len - 1)
+		special sim.special_of w i
+		if special == 1
+			bright light_of w i
+			light sim.Mover kind: sim.MV_FLASH sector: i high: bright low: (darkest w i bright) wait: 64 status: 7
+			set_special w:mut i 0
+			light.count = (math.bit_and (sim.random w:mut) 64) + 1
+			add_mover w:mut light false
+		elif special == 2
+			spawn_strobe w:mut i 15 false
+		elif special == 3
+			spawn_strobe w:mut i 35 false
+		elif special == 4
+			spawn_strobe w:mut i 15 false
+			set_special w:mut i 4
+		elif special == 8
+			bright light_of w i
+			add_mover w:mut (sim.Mover kind: sim.MV_GLOW sector: i high: bright low: (darkest w i bright) direction: -1) false
+			set_special w:mut i 0
+		elif special == 9
+			w.totalsecret += 1
+		elif special == 10
+			spawn_timed_door w:mut i false
+		elif special == 12
+			spawn_strobe w:mut i 35 true
+		elif special == 13
+			spawn_strobe w:mut i 15 true
+		elif special == 14
+			spawn_timed_door w:mut i true
+		elif special == 17
+			bright light_of w i
+			light sim.Mover kind: sim.MV_FLICKER sector: i high: bright low: ((darkest w i bright) + 16) count: 4
+			set_special w:mut i 0
+			add_mover w:mut light false
+
+// The first landing spot in a sector with the tag, in the order the objects were made.
+fn landing w(sim.World):ref tag(int) -> mem.Id<sim.Mobj>
+	for sector in (tagged w tag)
+		for thinker in w.thinkers
+			if thinker.ismover
+				next
+			spot sim.body w thinker.mobj
+			if spot.kind == info.MT_TELEPORTMAN and spot.sector == sector
+				ret thinker.mobj
+	ret mem.Id<sim.Mobj>
+
+fn:pub teleport w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) tag(int) side(int) thing(mem.Id<sim.Mobj>) -> bool
+	mo sim.get w thing
+	if (sim.any_bit mo.flags info.MF_MISSILE) or side == 1
+		ret false
+	target landing w tag
+	if !(sim.alive w target)
+		ret false
+	spot sim.body w target
+	old_x mo.x
+	old_y mo.y
+	old_z mo.z
+	if !(p_map.teleport_move w:mut acts thing spot.x spot.y)
+		ret false
+	mo = sim.get w thing
+	mo.z = mo.floorz
+	if mo.isplayer
+		w.player.viewz = mo.z + w.player.viewheight
+		mo.reactiontime = 18
+	mo.angle = spot.angle
+	mo.momx = 0
+	mo.momy = 0
+	mo.momz = 0
+	sim.save w:mut thing mo
+	fog p_mobj.spawn w:mut old_x old_y old_z info.MT_TFOG
+	sim.sound w:mut info.SFX_TELEPT fog
+	fine spot.angle.shift_right fixed.ANGLETOFINESHIFT
+	other p_mobj.spawn w:mut (spot.x + 20 * (fixed.cosine fine)) (spot.y + 20 * (fixed.sine fine)) mo.z info.MT_TFOG
+	sim.sound w:mut info.SFX_TELEPT other
+	ret true

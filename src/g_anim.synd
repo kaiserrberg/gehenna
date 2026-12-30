@@ -1,0 +1,48 @@
+// Floors and walls that move by changing their pictures. Ported from p_spec.c,
+// Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use src/wad
+use src/r_data
+
+// Three words for each: a flat or a texture, the first picture and the last.
+ANIMS:const "F NUKAGE1 NUKAGE3 F FWATER1 FWATER4 F SWATER1 SWATER4 F LAVA1 LAVA4 F BLOOD1 BLOOD3 F RROCK05 RROCK08 F SLIME01 SLIME04 F SLIME05 SLIME08 F SLIME09 SLIME12 T BLODGR1 BLODGR4 T SLADRIP1 SLADRIP3 T BLODRIP1 BLODRIP4 T FIREWALA FIREWALL T GSTFONT1 GSTFONT3 T FIRELAV3 FIRELAVA T FIREMAG1 FIREMAG3 T FIREBLU1 FIREBLU2 T ROCKRED1 ROCKRED3 T BFALL1 BFALL4 T SFALL1 SFALL4 T WFALL1 WFALL4 T DBRAIN1 DBRAIN4"
+TICS_PER_PICTURE:const 8
+
+struct:pub:copy Anim
+	isTexture(bool):pub
+	base(int):pub
+	count(int):pub
+
+// The ones the data has.
+fn:pub load wad_file(wad.Wad):ref art(r_data.Art):ref -> list<Anim>
+	words ANIMS.split " "
+	anims(list<Anim>) []
+	for i in 0..(words.len / 3 - 1)
+		isTexture (words.(i * 3) or "") == "T"
+		first words.(i * 3 + 1) or ""
+		last words.(i * 3 + 2) or ""
+		base 0
+		ends 0
+		if isTexture
+			base = r_data.texture_number art first
+			ends = r_data.texture_number art last
+			if base == 0
+				next
+		elif (wad.find wad_file first) >= 0
+			base = r_data.flat_number art wad_file first
+			ends = r_data.flat_number art wad_file last
+		else
+			next
+		if ends > base
+			anims add (Anim isTexture base (ends - base + 1))
+	ret anims
+
+// `tic` is the one that was just played: the original turns the pictures before it counts it.
+fn:pub step art(r_data.Art):mut anims(list<Anim>):ref tic(int)
+	for anim in anims
+		for number in anim.base..(anim.base + anim.count - 1)
+			shown anim.base + (tic / TICS_PER_PICTURE + number) % anim.count
+			if anim.isTexture
+				if number >= 0 and number < art.texture_now.len
+					art.texture_now.(number) = shown
+			elif number >= 0 and number < art.flat_now.len
+				art.flat_now.(number) = shown

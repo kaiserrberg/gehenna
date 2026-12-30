@@ -1,0 +1,419 @@
+// What lives in a level while it is played: the objects, the player and the moving floors.
+// Ported from p_mobj.h, p_spec.h, d_player.h, doomdef.h and d_items.c,
+// Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+//
+// The C code holds pointers to objects. Here an object is an `Id` of a pool: `get` gives a copy,
+// `save` puts it back, and after a call that may change the world the copy is read again.
+use std/mem
+use std/math
+use src/fixed
+use src/level
+use src/info
+use src/r_view
+
+TICRATE:const:pub 35
+
+WP_FIST:const:pub 0
+WP_PISTOL:const:pub 1
+WP_SHOTGUN:const:pub 2
+WP_CHAINGUN:const:pub 3
+WP_MISSILE:const:pub 4
+WP_PLASMA:const:pub 5
+WP_BFG:const:pub 6
+WP_CHAINSAW:const:pub 7
+WP_SUPERSHOTGUN:const:pub 8
+NUMWEAPONS:const:pub 9
+WP_NOCHANGE:const:pub 10
+
+AM_CLIP:const:pub 0
+AM_SHELL:const:pub 1
+AM_CELL:const:pub 2
+AM_MISL:const:pub 3
+NUMAMMO:const:pub 4
+AM_NOAMMO:const:pub 5
+
+PW_INVULNERABILITY:const:pub 0
+PW_STRENGTH:const:pub 1
+PW_INVISIBILITY:const:pub 2
+PW_IRONFEET:const:pub 3
+PW_ALLMAP:const:pub 4
+PW_INFRARED:const:pub 5
+NUMPOWERS:const:pub 6
+
+INVULNTICS:const:pub 1050
+INVISTICS:const:pub 2100
+INFRATICS:const:pub 4200
+IRONTICS:const:pub 2100
+
+IT_BLUECARD:const:pub 0
+IT_YELLOWCARD:const:pub 1
+IT_REDCARD:const:pub 2
+IT_BLUESKULL:const:pub 3
+IT_YELLOWSKULL:const:pub 4
+IT_REDSKULL:const:pub 5
+NUMCARDS:const:pub 6
+
+PST_LIVE:const:pub 0
+PST_DEAD:const:pub 1
+PST_REBORN:const:pub 2
+
+CF_NOCLIP:const:pub 1
+CF_GODMODE:const:pub 2
+
+BT_ATTACK:const:pub 1
+BT_USE:const:pub 2
+BT_CHANGE:const:pub 4
+BT_WEAPONSHIFT:const:pub 3
+BT_WEAPONMASK:const:pub 120
+
+SK_BABY:const:pub 0
+SK_EASY:const:pub 1
+SK_MEDIUM:const:pub 2
+SK_HARD:const:pub 3
+SK_NIGHTMARE:const:pub 4
+
+MTF_AMBUSH:const:pub 8
+
+VIEWHEIGHT:const:pub 2686976
+MAXHEALTH:const:pub 100
+MAXRADIUS:const:pub 2097152
+GRAVITY:const:pub 65536
+MAXMOVE:const:pub 1966080
+FLOATSPEED:const:pub 262144
+USERANGE:const:pub 4194304
+MELEERANGE:const:pub 4194304
+MISSILERANGE:const:pub 134217728
+BASETHRESHOLD:const:pub 100
+ONFLOORZ:const:pub -2147483648
+ONCEILINGZ:const:pub 2147483647
+
+MV_DOOR:const:pub 1
+MV_FLOOR:const:pub 2
+MV_CEILING:const:pub 3
+MV_PLAT:const:pub 4
+MV_FLASH:const:pub 5
+MV_STROBE:const:pub 6
+MV_GLOW:const:pub 7
+MV_FLICKER:const:pub 8
+
+struct:pub:copy Mobj
+	x(int):pub 0
+	y(int):pub 0
+	z(int):pub 0
+	angle(int):pub 0
+	sprite(int):pub 0
+	frame(int):pub 0
+	tics(int):pub 0
+	state(int):pub 0
+	flags(int):pub 0
+	health(int):pub 0
+	radius(int):pub 0
+	height(int):pub 0
+	momx(int):pub 0
+	momy(int):pub 0
+	momz(int):pub 0
+	floorz(int):pub 0
+	ceilingz(int):pub 0
+	kind(int):pub 0
+	movedir(int):pub 0
+	movecount(int):pub 0
+	reactiontime(int):pub 0
+	threshold(int):pub 0
+	lastlook(int):pub 0
+	// The sector the object stands in and its block of the blockmap, -1 when not linked.
+	sector(int):pub -1
+	block(int):pub -1
+	isplayer(bool):pub false
+	target(mem.Id<Mobj>):pub
+	tracer(mem.Id<Mobj>):pub
+	spawn(level.Spot):pub
+
+// What the player wants in one tic.
+struct:pub:copy Cmd
+	forwardmove(int):pub 0
+	sidemove(int):pub 0
+	angleturn(int):pub 0
+	buttons(int):pub 0
+
+// A picture of the weapon in the hands: the gun itself or its flash.
+struct:pub:copy Psp
+	state(int):pub 0
+	tics(int):pub 0
+	sx(int):pub 0
+	sy(int):pub 0
+
+struct:pub Player
+	mo(mem.Id<Mobj>):pub
+	cmd(Cmd):pub
+	powers(list<int>):pub
+	cards(list<int>):pub
+	weaponowned(list<int>):pub
+	ammo(list<int>):pub
+	maxammo(list<int>):pub
+	psp(list<Psp>):pub
+	attacker(mem.Id<Mobj>):pub
+	message(str):pub
+	state(int):pub 0
+	viewz(int):pub 0
+	viewheight(int):pub 2686976
+	deltaviewheight(int):pub 0
+	bob(int):pub 0
+	health(int):pub 100
+	armorpoints(int):pub 0
+	armortype(int):pub 0
+	backpack(bool):pub false
+	readyweapon(int):pub 1
+	pendingweapon(int):pub 1
+	attackdown(bool):pub false
+	usedown(bool):pub false
+	cheats(int):pub 0
+	refire(int):pub 0
+	killcount(int):pub 0
+	itemcount(int):pub 0
+	secretcount(int):pub 0
+	messagetics(int):pub 0
+	damagecount(int):pub 0
+	bonuscount(int):pub 0
+	extralight(int):pub 0
+	fixedcolormap(int):pub 0
+
+// A door, a lift, a moving floor or ceiling, or a light that changes by itself.
+struct:pub:copy Mover
+	kind(int):pub 0
+	sector(int):pub -1
+	variant(int):pub 0
+	speed(int):pub 0
+	direction(int):pub 0
+	olddirection(int):pub 0
+	low(int):pub 0
+	high(int):pub 0
+	wait(int):pub 0
+	count(int):pub 0
+	status(int):pub 0
+	oldstatus(int):pub 0
+	crush(bool):pub false
+	texture(int):pub 0
+	newspecial(int):pub 0
+	tag(int):pub 0
+
+// One step of the game runs these in the order they were made.
+struct:pub:copy Thinker
+	ismover(bool):pub false
+	mobj(mem.Id<Mobj>):pub
+	mover(mem.Id<Mover>):pub
+
+// A switch that goes back after a while. `where`: 0 top, 1 middle, 2 bottom.
+struct:pub:copy Button
+	line(int):pub 0
+	place(int):pub 0
+	texture(int):pub 0
+	timer(int):pub 0
+
+// A sound to be played. `origin` is an object, or else the point is given.
+struct:pub:copy Sound
+	sfx(int):pub 0
+	x(int):pub 0
+	y(int):pub 0
+	everywhere(bool):pub false
+	origin(mem.Id<Mobj>):pub
+
+// A monster that was taken away, as it was then. Others may still be aiming at it, and
+// the original reads its place from the memory it left behind.
+struct:pub Remain
+	id(mem.Id<Mobj>):pub
+	mo(Mobj):pub
+
+// A special line walked over or shot, to be acted on by the specials.
+struct:pub:copy Crossed
+	line(int):pub 0
+	side(int):pub 0
+	shot(bool):pub false
+	mobj(mem.Id<Mobj>):pub
+
+struct:pub World
+	map(level.Level):pub
+	player(Player):pub
+	mobjs(mem.Pool<Mobj>):pub
+	movers(mem.Pool<Mover>):pub
+	thinkers(list<Thinker>):pub
+	// The objects of every sector and of every block, the newest last.
+	sectorthings(list<list<mem.Id<Mobj>>>):pub
+	blockthings(list<list<mem.Id<Mobj>>>):pub
+	// The door or floor that is busy with a sector.
+	specialdata(list<mem.Id<Mover>>):pub
+	// Where the last boss throws its cubes, and which spot is next.
+	braintargets(list<mem.Id<Mobj>>):pub
+	braintargeton(int):pub 0
+	braineasy(int):pub 0
+	// Which map this is: some of them end when their bosses die.
+	episode(int):pub 1
+	gamemap(int):pub 1
+	commercial(bool):pub false
+	// Which object the monsters of a sector have heard.
+	soundtargets(list<mem.Id<Mobj>>):pub
+	// A line or sector with the current number has been visited already.
+	linemarks(list<int>):pub
+	sectormarks(list<int>):pub
+	buttons(list<Button>):pub
+	sounds(list<Sound>):pub
+	crossed(list<Crossed>):pub
+	// Moves by teleport so far.
+	warps(int):pub
+	// What the last move found. A skull that slams moves again in the middle of the first
+	// move, and the original then answers the first one with what the second left behind.
+	floatok(bool):pub
+	seenfloor(int):pub
+	remains(list<Remain>):pub
+	// How far the last shot or aim reached; it decides what a puff looks like.
+	attackrange(int):pub
+	// Pairs of switch textures: one before, the other after.
+	switches(list<int>):pub
+	// The height of every wall texture, in pixels.
+	textureheights(list<int>):pub
+	skyflat(int):pub 0
+	skill(int):pub 2
+	validcount(int):pub 1
+	rnd(int):pub 0
+	leveltime(int):pub 0
+	totalkills(int):pub 0
+	totalitems(int):pub 0
+	totalsecret(int):pub 0
+	// 0 the level goes on, 1 it is left, 2 left by the secret way.
+	exit(int):pub 0
+
+struct:pub:copy WeaponInfo
+	ammo(int):pub 0
+	up(int):pub 0
+	down(int):pub 0
+	ready(int):pub 0
+	attack(int):pub 0
+	flash(int):pub 0
+
+fn:pub weapon_info weapon(int) -> WeaponInfo
+	match weapon
+		0 -> ret WeaponInfo AM_NOAMMO info.S_PUNCHUP info.S_PUNCHDOWN info.S_PUNCH info.S_PUNCH1 0
+		1 -> ret WeaponInfo AM_CLIP info.S_PISTOLUP info.S_PISTOLDOWN info.S_PISTOL info.S_PISTOL1 info.S_PISTOLFLASH
+		2 -> ret WeaponInfo AM_SHELL info.S_SGUNUP info.S_SGUNDOWN info.S_SGUN info.S_SGUN1 info.S_SGUNFLASH1
+		3 -> ret WeaponInfo AM_CLIP info.S_CHAINUP info.S_CHAINDOWN info.S_CHAIN info.S_CHAIN1 info.S_CHAINFLASH1
+		4 -> ret WeaponInfo AM_MISL info.S_MISSILEUP info.S_MISSILEDOWN info.S_MISSILE info.S_MISSILE1 info.S_MISSILEFLASH1
+		5 -> ret WeaponInfo AM_CELL info.S_PLASMAUP info.S_PLASMADOWN info.S_PLASMA info.S_PLASMA1 info.S_PLASMAFLASH1
+		6 -> ret WeaponInfo AM_CELL info.S_BFGUP info.S_BFGDOWN info.S_BFG info.S_BFG1 info.S_BFGFLASH1
+		7 -> ret WeaponInfo AM_NOAMMO info.S_SAWUP info.S_SAWDOWN info.S_SAW info.S_SAW1 0
+		_ -> ret WeaponInfo AM_SHELL info.S_DSGUNUP info.S_DSGUNDOWN info.S_DSGUN info.S_DSGUN1 info.S_DSGUNFLASH1
+
+// An element of a list that may be missing.
+fn:pub at list(list<int>):ref i(int) -> int
+	found list.(i) or ret 0
+	ret found
+
+fn:pub put list(list<int>):mut i(int) value(int)
+	if i >= 0 and i < list.len
+		list.(i) = value
+
+// The object of a number; a monster that is gone reads as it was, anything else that is
+// gone as one with nothing in it.
+fn:pub get w(World):ref id(mem.Id<Mobj>) -> Mobj
+	if :found w.mobjs.get id
+		ret found clone
+	for left in w.remains
+		if left.id == id
+			ret left.mo clone
+	ret Mobj
+
+// What is asked about an object most often. `get` copies all of it, some 260 bytes.
+struct:pub:copy Body
+	x(int):pub
+	y(int):pub
+	z(int):pub
+	angle(int):pub
+	radius(int):pub
+	height(int):pub
+	flags(int):pub
+	health(int):pub
+	tics(int):pub
+	sector(int):pub
+	kind(int):pub
+	movedir(int):pub
+	movecount(int):pub
+	target(mem.Id<Mobj>):pub
+	isplayer(bool):pub
+
+fn:pub body w(World):ref id(mem.Id<Mobj>) -> Body
+	if :found w.mobjs.get id
+		ret Body found.x found.y found.z found.angle found.radius found.height found.flags found.health found.tics found.sector found.kind found.movedir found.movecount found.target found.isplayer
+	old get w id
+	ret Body old.x old.y old.z old.angle old.radius old.height old.flags old.health old.tics old.sector old.kind old.movedir old.movecount old.target old.isplayer
+
+fn:pub save w(World):mut id(mem.Id<Mobj>) mo(Mobj)
+	if :slot w.mobjs:mut.get_mut id
+		slot = mo
+
+fn:pub alive w(World):ref id(mem.Id<Mobj>) -> bool
+	ret w.mobjs has id
+
+fn:pub mover w(World):ref id(mem.Id<Mover>) -> Mover
+	if :found w.movers.get id
+		ret found clone
+	ret Mover
+
+fn:pub save_mover w(World):mut id(mem.Id<Mover>) state(Mover)
+	if :slot w.movers:mut.get_mut id
+		slot = state
+
+// The next number of the fixed table of chance.
+fn:pub random w(World):mut -> int
+	w.rnd = (w.rnd + 1) % 256
+	ret info.random_byte w.rnd
+
+// The difference of two draws, -255..255, in the order the C code takes them.
+fn:pub spread w(World):mut -> int
+	first random w:mut
+	second random w:mut
+	ret first - second
+
+fn:pub floor_of w(World):ref sector(int) -> int
+	found w.map.sectors.(sector) or ret 0
+	ret found.floorheight
+
+fn:pub ceiling_of w(World):ref sector(int) -> int
+	found w.map.sectors.(sector) or ret 0
+	ret found.ceilingheight
+
+fn:pub special_of w(World):ref sector(int) -> int
+	found w.map.sectors.(sector) or ret 0
+	ret found.special
+
+fn:pub line w(World):ref number(int) -> level.Line
+	found w.map.lines.(number) or ret (level.Line 0 0 0 0 0 0 0 0 0 -1 -1 (level.Box 0 0 0 0) 0 -1 -1)
+	ret found clone
+
+fn:pub sector_at w(World):ref x(int) y(int) -> int
+	number r_view.point_in_subsector w.map x y
+	found w.map.subsectors.(number) or ret 0
+	ret found.sector
+
+fn:pub sound w(World):mut sfx(int) origin(mem.Id<Mobj>)
+	mo body w origin
+	w.sounds add (Sound sfx mo.x mo.y false origin)
+
+// A sound of the player's own screen: a pickup, a menu.
+fn:pub local_sound w(World):mut sfx(int)
+	w.sounds add (Sound sfx 0 0 true)
+
+fn:pub sector_sound w(World):mut sfx(int) sector(int)
+	found w.map.sectors.(sector) or ret
+	w.sounds add (Sound sfx found.soundx found.soundy false)
+
+fn:pub say w(World):mut text(str)
+	w.player.message = text clone
+	w.player.messagetics = 4 * TICRATE
+
+// Flags are kept as bits of a number.
+fn:pub any_bit value(int) bits(int) -> bool
+	ret (math.bit_and value bits) != 0
+
+fn:pub clear_bit value(int) bits(int) -> int
+	ret math.bit_and value (-1 - bits)
+
+fn:pub set_bit value(int) bits(int) -> int
+	ret math.bit_or value bits

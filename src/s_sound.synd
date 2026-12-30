@@ -1,0 +1,72 @@
+// The sounds of the game: read from the WAD and played as loud as their distance allows.
+// Ported from s_sound.c and i_sound.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+// std/audio has no left and right for a voice, so where a sound comes from is not heard yet.
+use std/audio
+use src/fixed
+use src/info
+use src/sim
+use src/wad
+use src/i_sound
+use src/p_maputl
+
+CLIPPING_DIST:const 78643200
+CLOSE_DIST:const 10485760
+// How many sounds one tic may start.
+PER_TIC:const 8
+
+struct:pub Bank
+	// By the number of a sound; a sound the WAD does not have stays empty.
+	sounds(list<audio.Sound>):pub
+	has(list<bool>):pub
+
+// A sound lump: the format 3, the rate, the count of bytes, then the samples with 16 more on each side.
+fn:pub load wad_file(wad.Wad):ref -> Bank
+	sounds(list<audio.Sound>) []
+	has(list<bool>) []
+	for name in (info.SOUND_NAMES.split " ")
+		sound (audio.empty)
+		found false
+		lump wad.find wad_file "DS{name}"
+		if lump >= 0
+			bytes wad.data wad_file lump
+			if bytes.len > 40 and (wad.u16_at bytes 0) == 3
+				rate wad.u16_at bytes 2
+				count (wad.i32_at bytes 4) min (bytes.len - 8)
+				samples(buf<u8>) buf<u8>
+				for i in 24..(count - 9)
+					samples.add (bytes.get i or 128)
+				sound = i_sound.load:safe samples rate or (audio.empty)
+				found = true
+		sounds add sound:own
+		has add found
+	ret Bank sounds:own has:own
+
+// Plays what started in the last tic, and forgets it.
+fn:pub play bank(Bank):ref w(sim.World):mut volume(float)
+	hands w.player.mo
+	ear sim.body w hands
+	heard(list<int>) []
+	for event in w.sounds
+		sfx event.sfx
+		if heard has sfx or heard.len >= PER_TIC
+			next
+		if !(bank.has.(sfx) or false)
+			next
+		loud 1.0
+		own_ear event.everywhere or event.origin == hands
+		if !own_ear
+			x event.x
+			y event.y
+			if sim.alive w event.origin
+				from sim.body w event.origin
+				x = from.x
+				y = from.y
+			away p_maputl.approx_distance (x - ear.x) (y - ear.y)
+			if away > CLIPPING_DIST
+				next
+			if away > CLOSE_DIST
+				loud = (CLIPPING_DIST - away).to_float / (CLIPPING_DIST - CLOSE_DIST).to_float
+		heard add sfx
+		sound bank.sounds.(sfx) or next
+		_ audio.play sound volume: (loud * volume)
+	w.sounds.clear

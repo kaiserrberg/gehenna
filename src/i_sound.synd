@@ -1,0 +1,40 @@
+// Sounds of a WAD are bare 8-bit samples; std/audio reads WAV, so a header is put before them.
+use std/audio
+
+fn put_text to(buf<u8>):mut text(str)
+	bytes text.to_buf
+	to.add bytes
+
+fn put_number to(buf<u8>):mut value(int) size(int)
+	left value
+	for _ in 1..size
+		to.add ((left % 256).to_u8:safe or 0)
+		left /= 256
+
+// One channel, one unsigned byte per sample.
+fn:pub as_wav samples(buf<u8>):ref rate(int) -> buf<u8>
+	wav(buf<u8>) buf<u8>
+	put_text wav:mut "RIFF"
+	put_number wav:mut (36 + samples.len) 4
+	put_text wav:mut "WAVEfmt "
+	put_number wav:mut 16 4
+	put_number wav:mut 1 2
+	put_number wav:mut 1 2
+	put_number wav:mut rate 4
+	put_number wav:mut rate 4
+	put_number wav:mut 1 2
+	put_number wav:mut 8 2
+	put_text wav:mut "data"
+	put_number wav:mut samples.len 4
+	wav.add samples
+	ret wav
+
+fn:pub:safe load samples(buf<u8>):ref rate(int) -> audio.Sound
+	ret audio.decode:pass (as_wav samples rate)
+
+test "bare samples become a sound of the same length"
+	samples(buf<u8>) buf<u8>
+	samples.resize 11025 128
+	assert (as_wav samples 11025).len == 11069
+	sound load:safe samples 11025 or (audio.empty)
+	assert sound.length == 1_s

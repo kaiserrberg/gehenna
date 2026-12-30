@@ -1,0 +1,124 @@
+// Fixed point 16.16, 32-bit angles and the trigonometry tables.
+// Ported from m_fixed.c, tables.c and r_main.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+// Values are `int`; they are cut to 32 bits where the C code relies on it.
+use std/math
+use std/mem
+
+FRACBITS:const:pub 16
+FRACUNIT:const:pub 65536
+MAXINT:const:pub 2147483647
+MININT:const:pub -2147483648
+
+ANG45:const:pub 0x20000000
+ANG90:const:pub 0x40000000
+ANG180:const:pub 0x80000000
+ANG270:const:pub 0xC0000000
+FINEANGLES:const:pub 8192
+FINEMASK:const:pub 8191
+ANGLETOFINESHIFT:const:pub 19
+SLOPERANGE:const:pub 2048
+
+// Written by tools/gen_tables.py.
+TABLES:const embed_file "tables.bin"
+
+// Cut to a signed 32-bit number, as an `int` of C.
+fn:pub wrap x(int) -> int
+	ret (math.bit_and (x + 0x80000000) 0xFFFFFFFF) - 0x80000000
+
+// Cut to an unsigned 32-bit number, as an `angle_t`.
+fn:pub turn x(int) -> int
+	ret math.bit_and x 0xFFFFFFFF
+
+fn:pub shr x(int) by(int) -> int
+	ret x.shift_right by
+
+fn:pub mul a(int) b(int) -> int
+	ret wrap ((a * b).shift_right 16)
+
+// Division of two fixed numbers; a quotient that does not fit gives the far end of the range.
+fn:pub div a(int) b(int) -> int
+	if ((a.abs).shift_right 14) >= b.abs
+		ret MININT if (a < 0) != (b < 0) else MAXINT
+	ret (a * 65536) / b
+
+fn entry i(int) -> int
+	value TABLES.read<i32> (i * 4) or 0
+	ret value.to_int
+
+fn:pub tangent i(int) -> int
+	ret entry i
+
+fn:pub sine i(int) -> int
+	ret entry (4096 + i)
+
+fn:pub cosine i(int) -> int
+	ret entry (6144 + i)
+
+fn:pub arctangent i(int) -> int
+	ret entry (14336 + i)
+
+fn:pub gamma level(int) value(int) -> int
+	found TABLES.read<u8> (65540 + level * 256 + value) or 0
+	ret found.to_int
+
+fn slope num(int) den(int) -> int
+	if den < 512
+		ret SLOPERANGE
+	ans (turn (num * 8)) / (den.shift_right 8)
+	ret ans min SLOPERANGE
+
+// The angle of the vector (x, y): 0 is east, ANG90 is north.
+fn:pub point_angle dx(int) dy(int) -> int
+	x dx
+	y dy
+	if x == 0 and y == 0
+		ret 0
+	if x >= 0
+		if y >= 0
+			if x > y
+				ret arctangent (slope y x)
+			ret turn (ANG90 - 1 - (arctangent (slope x y)))
+		y = -y
+		if x > y
+			ret turn (-(arctangent (slope y x)))
+		ret turn (ANG270 + (arctangent (slope x y)))
+	x = -x
+	if y >= 0
+		if x > y
+			ret turn (ANG180 - 1 - (arctangent (slope y x)))
+		ret turn (ANG90 + (arctangent (slope x y)))
+	y = -y
+	if x > y
+		ret turn (ANG180 + (arctangent (slope y x)))
+	ret turn (ANG270 - 1 - (arctangent (slope x y)))
+
+fn:pub point_distance dx(int) dy(int) -> int
+	x dx.abs
+	y dy.abs
+	if y > x
+		x, y = y, x
+	ratio (((div y x).shift_right 5) max 0) min SLOPERANGE
+	angle (turn ((arctangent ratio) + ANG90)).shift_right ANGLETOFINESHIFT
+	ret div x (sine angle)
+
+test "multiplication and division keep 16 bits of fraction"
+	assert (mul (3 * FRACUNIT) (FRACUNIT / 2)) == 98304
+	assert (mul (-3 * FRACUNIT) (FRACUNIT / 2)) == -98304
+	assert (div (3 * FRACUNIT) (2 * FRACUNIT)) == 98304
+	assert (div (-3 * FRACUNIT) (2 * FRACUNIT)) == -98304
+
+test "a quotient that does not fit stops at the end of the range"
+	assert (div FRACUNIT 0) == MAXINT
+	assert (div (-FRACUNIT) 1) == MININT
+
+test "numbers wrap as in C"
+	assert (wrap 0x80000000) == MININT
+	assert (wrap (-1)) == -1
+	assert (turn (-1)) == 0xFFFFFFFF
+	assert (turn (ANG270 + ANG180)) == ANG90
+
+test "the angles of the four directions"
+	assert (point_angle 1000000 0) == 0
+	assert (point_angle 0 1000000) == ANG90 - 1
+	assert (point_angle -1000000 0) == ANG180 - 1
+	assert (point_angle 0 -1000000) == ANG270

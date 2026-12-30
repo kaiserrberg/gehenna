@@ -1,0 +1,91 @@
+// What lies over the view: health and ammunition, messages, the menu, and the tint of the screen.
+// The readout is the port's own; the tints follow st_stuff.c,
+// Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/math
+use src/video
+use src/sim
+use src/g_font
+
+TINTS:const:pub 14
+
+fn key_ink inks(g_font.Inks) card(int) -> u8
+	colour card % 3
+	if colour == 0
+		ret inks.blue
+	if colour == 1
+		ret inks.yellow
+	ret inks.red
+
+fn:pub status screen(video.Screen):mut font(g_font.Font):ref inks(g_font.Inks) w(sim.World):ref
+	health w.player.health
+	hurt inks.red if health <= 25 else inks.white
+	g_font.write screen:mut font "HEALTH {health}" 6 188 2 hurt inks.dark
+	ammo (sim.weapon_info w.player.readyweapon).ammo
+	if ammo != sim.AM_NOAMMO
+		rounds "AMMO {sim.at w.player.ammo ammo}"
+		g_font.write screen:mut font rounds (314 - (g_font.width rounds 2)) 188 2 inks.yellow inks.dark
+	if w.player.armorpoints > 0
+		g_font.write screen:mut font "ARMOR {w.player.armorpoints}" 108 188 2 inks.grey inks.dark
+	left 186
+	for card in 0..5
+		if (sim.at w.player.cards card) != 0
+			g_font.block screen:mut left (188 if card < 3 else 194) 6 4 (key_ink inks card)
+			left += 8 if card != 2 else -16
+	if w.player.messagetics > 0
+		g_font.write screen:mut font w.player.message 4 4 1 inks.white inks.dark
+	death screen:mut font inks w
+
+// What to press after dying; it stands over the view whichever bar is below it.
+fn:pub death screen(video.Screen):mut font(g_font.Font):ref inks(g_font.Inks) w(sim.World):ref
+	if w.player.state == sim.PST_DEAD
+		g_font.write screen:mut font "YOU DIED - PRESS E" (160 - (g_font.width "YOU DIED - PRESS E" 2) / 2) 80 2 inks.red inks.dark
+
+fn:pub menu screen(video.Screen):mut font(g_font.Font):ref inks(g_font.Inks) items(list<str>):ref chosen(int)
+	tall items.len * 14 + 34
+	top 100 - tall / 2
+	g_font.block screen:mut 76 top 168 tall inks.dark
+	g_font.block screen:mut 76 top 168 2 inks.red
+	g_font.write screen:mut font "GEHENNA" (160 - (g_font.width "GEHENNA" 3) / 2) (top + 8) 3 inks.red inks.dark
+	for i, item in items
+		ink inks.yellow if i == chosen else inks.white
+		g_font.write screen:mut font item (160 - (g_font.width item 2) / 2) (top + 30 + i * 14) 2 ink inks.dark
+
+// The palette moved towards a colour by `part` of `whole`.
+fn tinted base(buf<u8>):ref red(int) green(int) blue(int) part(int) whole(int) -> buf<u8>
+	out(buf<u8>) buf<u8>
+	wanted [red, green, blue]
+	for i in 0..767
+		old (base.get i or 0).to_int
+		target wanted.(i % 3) or 0
+		mixed old + (target - old) * part / whole
+		out.add (((mixed max 0) min 255).to_u8:safe or 0)
+	ret out
+
+// The palettes of the screen: the plain one, eight reds of pain, four golds of a pickup, the green of the suit.
+fn:pub tints data(buf<u8>):ref -> list<buf<u8>>
+	all(list<buf<u8>>) []
+	if data.len >= 768 * TINTS
+		for n in 0..(TINTS - 1)
+			one(buf<u8>) buf<u8>
+			for i in (n * 768)..(n * 768 + 767)
+				one.add (data.get i or 0)
+			all add one:own
+		ret all
+	all add (tinted data 0 0 0 0 1)
+	for n in 1..8
+		all add (tinted data 255 0 0 n 9)
+	for n in 1..4
+		all add (tinted data 215 186 69 n 8)
+	all add (tinted data 0 255 0 1 8)
+	ret all
+
+// Which of them the player sees now.
+fn:pub tint_of w(sim.World):ref -> int
+	if w.player.damagecount > 0
+		ret ((w.player.damagecount + 7) / 8) min 8
+	if w.player.bonuscount > 0
+		ret 8 + (((w.player.bonuscount + 7) / 8) min 4)
+	suit sim.at w.player.powers sim.PW_IRONFEET
+	if suit > 128 or (math.bit_and suit 8) != 0
+		ret 13
+	ret 0

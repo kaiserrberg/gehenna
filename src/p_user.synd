@@ -1,0 +1,195 @@
+// The player: walking, looking up and down with the step, using things, changing weapons.
+// Ported from p_user.c and p_pspr.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/mem
+use std/math
+use src/fixed
+use src/info
+use src/sim
+use src/p_mobj
+use src/p_map
+use src/p_switch
+
+MAXBOB:const 1048576
+TURN_STEP:const 59652323
+
+fn thrust w(sim.World):mut angle(int) push(int)
+	hands w.player.mo
+	mo sim.get w hands
+	fine angle.shift_right fixed.ANGLETOFINESHIFT
+	mo.momx += fixed.mul push (fixed.cosine fine)
+	mo.momy += fixed.mul push (fixed.sine fine)
+	sim.save w:mut hands mo
+
+// Where the eyes are: the head bobs with the speed of the walk.
+fn calc_height w(sim.World):mut
+	mo sim.get w w.player.mo
+	on_ground mo.z <= mo.floorz
+	bob ((fixed.mul mo.momx mo.momx) + (fixed.mul mo.momy mo.momy)).shift_right 2
+	w.player.bob = bob min MAXBOB
+	top mo.ceilingz - 4 * fixed.FRACUNIT
+	if !on_ground
+		w.player.viewz = mo.z + w.player.viewheight
+		ret
+	angle math.bit_and (409 * w.leveltime) fixed.FINEMASK
+	sway fixed.mul (w.player.bob / 2) (fixed.sine angle)
+	if w.player.state == sim.PST_LIVE
+		w.player.viewheight += w.player.deltaviewheight
+		if w.player.viewheight > sim.VIEWHEIGHT
+			w.player.viewheight = sim.VIEWHEIGHT
+			w.player.deltaviewheight = 0
+		if w.player.viewheight < sim.VIEWHEIGHT / 2
+			w.player.viewheight = sim.VIEWHEIGHT / 2
+			if w.player.deltaviewheight <= 0
+				w.player.deltaviewheight = 1
+		if w.player.deltaviewheight != 0
+			w.player.deltaviewheight += fixed.FRACUNIT / 4
+			if w.player.deltaviewheight == 0
+				w.player.deltaviewheight = 1
+	w.player.viewz = (mo.z + w.player.viewheight + sway) min top
+
+fn move_player w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>)
+	hands w.player.mo
+	cmd w.player.cmd
+	mo sim.get w hands
+	mo.angle = fixed.turn (mo.angle + cmd.angleturn * 65536)
+	sim.save w:mut hands mo
+	on_ground mo.z <= mo.floorz
+	if cmd.forwardmove != 0 and on_ground
+		thrust w:mut mo.angle (cmd.forwardmove * 2048)
+	if cmd.sidemove != 0 and on_ground
+		thrust w:mut (fixed.turn (mo.angle - fixed.ANG90)) (cmd.sidemove * 2048)
+	if (cmd.forwardmove != 0 or cmd.sidemove != 0) and mo.state == info.S_PLAY
+		_ p_mobj.set_state w:mut acts hands info.S_PLAY_RUN1
+
+// Steps the pictures of the weapon.
+fn move_psprites w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>)
+	for place in 0..1
+		psp w.player.psp.(place) or next
+		if psp.state == 0 or psp.tics == -1
+			next
+		state psp.state
+		left psp.tics - 1
+		if :slot w.player.psp:mut.get_mut place
+			slot.tics = left
+		if left == 0
+			p_mobj.set_psprite w:mut acts place (info.state state).nextstate
+	// The flash rides with the gun.
+	gun w.player.psp.(0) or ret
+	x gun.sx
+	y gun.sy
+	if :flash w.player.psp:mut.get_mut 1
+		flash.sx = x
+		flash.sy = y
+
+// The dead fall and turn to whoever did it.
+fn death_think w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>)
+	move_psprites w:mut acts
+	floor 6 * fixed.FRACUNIT
+	if w.player.viewheight > floor
+		w.player.viewheight -= fixed.FRACUNIT
+	w.player.viewheight = w.player.viewheight max floor
+	w.player.deltaviewheight = 0
+	calc_height w:mut
+	hands w.player.mo
+	mo sim.get w hands
+	fading true
+	if (sim.alive w w.player.attacker) and w.player.attacker != hands
+		killer sim.body w w.player.attacker
+		angle fixed.point_angle (killer.x - mo.x) (killer.y - mo.y)
+		delta fixed.turn (angle - mo.angle)
+		if delta < TURN_STEP or delta > 4294967296 - TURN_STEP
+			mo.angle = angle
+		else
+			mo.angle = fixed.turn (mo.angle + (TURN_STEP if delta < fixed.ANG180 else -TURN_STEP))
+			fading = false
+		sim.save w:mut hands mo
+	if fading and w.player.damagecount > 0
+		w.player.damagecount -= 1
+	if (math.bit_and w.player.cmd.buttons sim.BT_USE) != 0
+		w.player.state = sim.PST_REBORN
+
+fn change_weapon w(sim.World):mut buttons(int)
+	wanted (math.bit_and buttons sim.BT_WEAPONMASK).shift_right sim.BT_WEAPONSHIFT
+	ready w.player.readyweapon
+	// The same key picks the better of two weapons.
+	if wanted == sim.WP_FIST and (sim.at w.player.weaponowned sim.WP_CHAINSAW) != 0
+		if !(ready == sim.WP_CHAINSAW and (sim.at w.player.powers sim.PW_STRENGTH) != 0)
+			wanted = sim.WP_CHAINSAW
+	// The second barrel is only in the games of numbered maps.
+	if w.commercial and wanted == sim.WP_SHOTGUN and (sim.at w.player.weaponowned sim.WP_SUPERSHOTGUN) != 0 and ready != sim.WP_SUPERSHOTGUN
+		wanted = sim.WP_SUPERSHOTGUN
+	if (sim.at w.player.weaponowned wanted) != 0 and wanted != ready
+		w.player.pendingweapon = wanted
+
+fn count_down w(sim.World):mut power(int) -> int
+	left sim.at w.player.powers power
+	if left == 0
+		ret 0
+	sim.put w.player.powers:mut power (left - 1)
+	ret left - 1
+
+fn run_powers w(sim.World):mut
+	strength sim.at w.player.powers sim.PW_STRENGTH
+	if strength != 0
+		sim.put w.player.powers:mut sim.PW_STRENGTH (strength + 1)
+	_ count_down w:mut sim.PW_INVULNERABILITY
+	if (sim.at w.player.powers sim.PW_INVISIBILITY) != 0
+		if (count_down w:mut sim.PW_INVISIBILITY) == 0
+			hands w.player.mo
+			mo sim.get w hands
+			mo.flags = sim.clear_bit mo.flags info.MF_SHADOW
+			sim.save w:mut hands mo
+	_ count_down w:mut sim.PW_INFRARED
+	_ count_down w:mut sim.PW_IRONFEET
+	w.player.damagecount = (w.player.damagecount - 1) max 0
+	w.player.bonuscount = (w.player.bonuscount - 1) max 0
+	// A power that is running out blinks.
+	safe sim.at w.player.powers sim.PW_INVULNERABILITY
+	sight sim.at w.player.powers sim.PW_INFRARED
+	colormap 0
+	if safe != 0
+		if safe > 128 or (math.bit_and safe 8) != 0
+			colormap = 32
+	elif sight != 0
+		if sight > 128 or (math.bit_and sight 8) != 0
+			colormap = 1
+	w.player.fixedcolormap = colormap
+
+fn:pub think_player w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>)
+	hands w.player.mo
+	mo sim.get w hands
+	if (math.bit_and w.player.cheats sim.CF_NOCLIP) != 0
+		mo.flags = sim.set_bit mo.flags info.MF_NOCLIP
+	else
+		mo.flags = sim.clear_bit mo.flags info.MF_NOCLIP
+	// The saw drags its holder forward.
+	if sim.any_bit mo.flags info.MF_JUSTATTACKED
+		w.player.cmd.angleturn = 0
+		w.player.cmd.forwardmove = 100
+		w.player.cmd.sidemove = 0
+		mo.flags = sim.clear_bit mo.flags info.MF_JUSTATTACKED
+	sim.save w:mut hands mo
+	if w.player.state == sim.PST_DEAD
+		death_think w:mut acts
+		ret
+	if mo.reactiontime > 0
+		mo.reactiontime -= 1
+		sim.save w:mut hands mo
+	else
+		move_player w:mut acts
+	calc_height w:mut
+	if (sim.special_of w (sim.body w hands).sector) != 0
+		p_switch.floor_effect w:mut acts
+	buttons w.player.cmd.buttons
+	if (math.bit_and buttons sim.BT_CHANGE) != 0
+		change_weapon w:mut buttons
+	if (math.bit_and buttons sim.BT_USE) != 0
+		if !w.player.usedown
+			number, side p_map.use_target w:mut
+			if number >= 0
+				_ p_switch.use_line w:mut acts hands number side
+			w.player.usedown = true
+	else
+		w.player.usedown = false
+	move_psprites w:mut acts
+	run_powers w:mut

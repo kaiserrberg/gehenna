@@ -1,0 +1,49 @@
+!unsafe
+// Mouse look. std/gpu gives only the place of the cursor, so the system is asked directly:
+// the cursor is hidden, its way from the middle of the window is taken, and it goes back.
+use std/mem
+
+extern "c" "user32.dll"
+	fn GetActiveWindow -> ptr<u8>
+	fn GetClientRect window(ptr<u8>) to(ptr<i32>) -> i32
+	fn ClientToScreen window(ptr<u8>) point(ptr<i32>) -> i32
+	fn GetCursorPos point(ptr<i32>) -> i32
+	fn SetCursorPos x(i32) y(i32) -> i32
+	fn ShowCursor isShown(i32) -> i32
+
+struct:pub Mouse
+	isHeld(bool):pub false
+
+// How far the mouse went to the right since the last call, in points of the screen.
+// The first call after `hold` only takes the cursor and answers zero.
+fn:pub turn mouse(Mouse):mut -> int
+	moved 0
+	unsafe
+		window GetActiveWindow
+		if mem.is_null window
+			ret 0
+		rect(ptr<i32>) alloc 4
+		defer free rect 4
+		GetClientRect window rect
+		middle(ptr<i32>) alloc 2
+		defer free middle 2
+		ptr_write middle ((ptr_read (mem.step rect 2)) / 2)
+		ptr_write (mem.step middle 1) ((ptr_read (mem.step rect 3)) / 2)
+		ClientToScreen window middle
+		at(ptr<i32>) alloc 2
+		defer free at 2
+		GetCursorPos at
+		if mouse.isHeld
+			moved = (ptr_read at).to_int - (ptr_read middle).to_int
+		else
+			ShowCursor 0
+			mouse.isHeld = true
+		SetCursorPos (ptr_read middle) (ptr_read (mem.step middle 1))
+	ret moved
+
+fn:pub release mouse(Mouse):mut
+	if !mouse.isHeld
+		ret
+	unsafe
+		ShowCursor 1
+	mouse.isHeld = false

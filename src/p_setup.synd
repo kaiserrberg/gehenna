@@ -1,0 +1,140 @@
+// Makes a level ready to be played: the player, the things of the map and what its sectors start doing.
+// Ported from p_setup.c, p_mobj.c and g_game.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/mem
+use std/math
+use src/fixed
+use src/level
+use src/info
+use src/sim
+use src/r_data
+use src/p_mobj
+use src/p_spec
+use src/p_pspr
+
+// Thing types of the map that are not objects.
+PLAYER_START:const 1
+MATCH_START:const 11
+MULTIPLAYER_ONLY:const 16
+
+// How a player begins a new game: a pistol, fists and fifty rounds. A button already
+// held does nothing until it is let go.
+fn:pub new_player -> sim.Player
+	powers [0] repeat 6
+	cards [0] repeat 6
+	ret sim.Player mo: mem.Id<sim.Mobj> cmd: sim.Cmd powers: powers cards: cards weaponowned: [1, 1, 0, 0, 0, 0, 0, 0, 0] ammo: [50, 0, 0, 0] maxammo: [200, 50, 300, 50] psp: [sim.Psp, sim.Psp] attacker: mem.Id<sim.Mobj> message: "" attackdown: true usedown: true
+
+fn find_kind number(int) -> int
+	for kind in 0..(info.NUMKINDS - 1)
+		if (info.kind kind).doomednum == number
+			ret kind
+	ret -1
+
+// Keys and powers stay behind when a level is left or started again.
+fn fresh player(sim.Player):mut
+	player.powers = [0] repeat 6
+	player.cards = [0] repeat 6
+	player.message = ""
+	player.messagetics = 0
+	player.damagecount = 0
+	player.bonuscount = 0
+	player.extralight = 0
+	player.fixedcolormap = 0
+	player.refire = 0
+	player.killcount = 0
+	player.itemcount = 0
+	player.secretcount = 0
+	player.state = sim.PST_LIVE
+	player.viewheight = sim.VIEWHEIGHT
+	player.deltaviewheight = 0
+	player.bob = 0
+
+fn later_games kind(int) -> bool
+	ret kind >= 64 and ([64, 65, 66, 67, 68, 69, 71, 84, 88, 89] has kind)
+
+fn facing degrees(int) -> int
+	ret fixed.turn (fixed.ANG45 * (degrees / 45))
+
+fn spawn_player w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) spot(level.Spot):ref
+	id p_mobj.spawn w:mut spot.x spot.y sim.ONFLOORZ info.MT_PLAYER
+	mo sim.get w id
+	mo.angle = facing spot.angle
+	mo.health = w.player.health
+	mo.isplayer = true
+	mo.spawn = spot
+	sim.save w:mut id mo
+	w.player.mo = id
+	w.player.viewz = mo.z + sim.VIEWHEIGHT
+	p_pspr.setup_psprites w:mut acts
+
+fn spawn_thing w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) spot(level.Spot):ref
+	if spot.kind == MATCH_START or (spot.kind >= 2 and spot.kind <= 4)
+		ret
+	if spot.kind == PLAYER_START
+		spawn_player w:mut acts spot
+		ret
+	if (math.bit_and spot.options MULTIPLAYER_ONLY) != 0
+		ret
+	// The map marks every thing with the skills it belongs to.
+	wanted 4
+	if w.skill <= sim.SK_EASY
+		wanted = 1
+	elif w.skill == sim.SK_MEDIUM
+		wanted = 2
+	if (math.bit_and spot.options wanted) == 0
+		ret
+	kind find_kind spot.kind
+	if kind < 0
+		ret
+	made info.kind kind
+	z sim.ONFLOORZ
+	if sim.any_bit made.flags info.MF_SPAWNCEILING
+		z = sim.ONCEILINGZ
+	id p_mobj.spawn w:mut spot.x spot.y z kind
+	mo sim.get w id
+	mo.spawn = spot
+	mo.angle = facing spot.angle
+	if mo.tics > 0
+		mo.tics = 1 + (sim.random w:mut) % mo.tics
+	if sim.any_bit mo.flags info.MF_COUNTKILL
+		w.totalkills += 1
+	if sim.any_bit mo.flags info.MF_COUNTITEM
+		w.totalitems += 1
+	if (math.bit_and spot.options sim.MTF_AMBUSH) != 0
+		mo.flags = sim.set_bit mo.flags info.MF_AMBUSH
+	sim.save w:mut id mo
+
+fn texture_heights art(r_data.Art):ref -> list<int>
+	heights(list<int>) []
+	for texture in art.textures
+		heights add texture.height
+	ret heights
+
+fn empty_lists count(int) -> list<list<mem.Id<sim.Mobj>>>
+	lists(list<list<mem.Id<sim.Mobj>>>) []
+	for _ in 1..count
+		lists add []
+	ret lists
+
+// `map` comes freshly loaded: playing changes it.
+fn:pub:safe build map(level.Level):own art(r_data.Art):ref player(sim.Player):own acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) skill(int) episode(int) gamemap(int) commercial(bool) -> sim.World
+	fresh player:mut
+	sectors map.sectors.len
+	lines map.lines.len
+	blocks map.blockwidth * map.blockheight
+	spots map.spots clone
+	nobody mem.Id<sim.Mobj>
+	heard [nobody] repeat sectors
+	idle(mem.Id<sim.Mover>) mem.Id<sim.Mover>
+	busy [idle] repeat sectors
+	skyflat art.skyflat
+	switches p_spec.switch_textures art
+	w sim.World map: map player: player mobjs: mem.Pool<sim.Mobj> movers: mem.Pool<sim.Mover> thinkers: [] sectorthings: (empty_lists sectors) blockthings: (empty_lists blocks) specialdata: busy soundtargets: heard linemarks: ([0] repeat lines) sectormarks: ([0] repeat sectors) buttons: [] sounds: [] crossed: [] warps: 0 floatok: false seenfloor: 0 remains: [] attackrange: 0 switches: switches textureheights: (texture_heights art) braintargets: [] skyflat: skyflat skill: skill episode: episode gamemap: gamemap commercial: commercial
+	for spot in spots
+		// A monster of the numbered maps elsewhere ends the list of things, as in the original.
+		if !commercial and (later_games spot.kind)
+			break
+		spawn_thing w:mut acts spot
+	if !(sim.alive w w.player.mo)
+		fail Error "level" "the map has no start for the player"
+	p_spec.spawn_specials w:mut
+	ret w

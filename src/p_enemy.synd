@@ -1,0 +1,951 @@
+// What the monsters do: looking, chasing, attacking, dying, and the bosses.
+// Ported from p_enemy.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/mem
+use std/math
+use src/fixed
+use src/info
+use src/sim
+use src/p_maputl
+use src/p_mobj
+use src/p_map
+use src/p_sight
+use src/p_inter
+use src/p_move
+use src/p_spec
+use src/p_switch
+
+NODIR:const 8
+EIGHTH:const 536870912
+TRACE_TURN:const 201326592
+FAT_SPREAD:const 134217728
+SKULL_SPEED:const 1310720
+
+// The step along each of the eight ways, east first, counter-clockwise.
+fn step_x way(int) -> int
+	match way
+		0 -> ret 65536
+		1, 7 -> ret 47000
+		3, 5 -> ret -47000
+		4 -> ret -65536
+		_ -> ret 0
+
+fn step_y way(int) -> int
+	match way
+		1, 3 -> ret 47000
+		2 -> ret 65536
+		5, 7 -> ret -47000
+		6 -> ret -65536
+		_ -> ret 0
+
+fn sees w(sim.World):mut id(mem.Id<sim.Mobj>) target(mem.Id<sim.Mobj>) -> bool
+	ret p_sight.check_sight w:mut id target
+
+fn set w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) state(int)
+	_ p_mobj.set_state w:mut acts id state
+
+fn add_flags w(sim.World):mut id(mem.Id<sim.Mobj>) bits(int)
+	if :slot w.mobjs:mut.get_mut id
+		slot.flags = sim.set_bit slot.flags bits
+
+fn drop_flags w(sim.World):mut id(mem.Id<sim.Mobj>) bits(int)
+	if :slot w.mobjs:mut.get_mut id
+		slot.flags = sim.clear_bit slot.flags bits
+
+// --- walking -----------------------------------------------------------------
+
+fn move w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) -> bool
+	mo sim.body w id
+	if mo.movedir == NODIR
+		ret false
+	speed (info.kind mo.kind).speed
+	to_x mo.x + speed * (step_x mo.movedir)
+	to_y mo.y + speed * (step_y mo.movedir)
+	hits(list<int>) []
+	clip p_map.try_move_noting w:mut acts id to_x to_y hits:mut
+	if !clip.ok
+		// A floating monster rises or sinks to get past.
+		if (sim.any_bit (sim.body w id).flags info.MF_FLOAT) and clip.floatok
+			if :slot w.mobjs:mut.get_mut id
+				if slot.z < clip.floorz
+					slot.z += sim.FLOATSPEED
+				else
+					slot.z -= sim.FLOATSPEED
+				slot.flags = sim.set_bit slot.flags info.MF_INFLOAT
+			ret true
+		if hits.is_empty
+			ret false
+		// What stands in the way may be a door.
+		head w:mut id NODIR
+		opened false
+		for i in 1..hits.len
+			number hits.(hits.len - i) or next
+			if p_switch.use_line w:mut acts id number 0
+				opened = true
+		ret opened
+	p_switch.act_on_crossed w:mut acts
+	if :slot w.mobjs:mut.get_mut id
+		slot.flags = sim.clear_bit slot.flags info.MF_INFLOAT
+		if !(sim.any_bit slot.flags info.MF_FLOAT)
+			slot.z = slot.floorz
+	ret true
+
+fn try_walk w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) -> bool
+	if !(move w:mut acts id)
+		ret false
+	count math.bit_and (sim.random w:mut) 15
+	if :slot w.mobjs:mut.get_mut id
+		slot.movecount = count
+	ret true
+
+fn head w(sim.World):mut id(mem.Id<sim.Mobj>) way(int)
+	if :slot w.mobjs:mut.get_mut id
+		slot.movedir = way
+
+fn walk_to w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) way(int) -> bool
+	head w:mut id way
+	ret try_walk w:mut acts id
+
+// Picks a way towards the target, not turning back unless nothing else is left.
+fn new_chase_dir w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	mo sim.body w id
+	if !(sim.alive w mo.target)
+		ret
+	target sim.body w mo.target
+	olddir mo.movedir
+	turnaround NODIR if olddir == NODIR else (olddir + 4) % 8
+	dx target.x - mo.x
+	dy target.y - mo.y
+	first NODIR
+	second NODIR
+	if dx > 10 * fixed.FRACUNIT
+		first = 0
+	elif dx < -10 * fixed.FRACUNIT
+		first = 4
+	if dy < -10 * fixed.FRACUNIT
+		second = 6
+	elif dy > 10 * fixed.FRACUNIT
+		second = 2
+	if first != NODIR and second != NODIR
+		diagonal 0
+		if dy < 0
+			diagonal = 7 if dx > 0 else 5
+		else
+			diagonal = 1 if dx > 0 else 3
+		head w:mut id diagonal
+		if diagonal != turnaround
+			if try_walk w:mut acts id
+				ret
+	steeper false
+	if (sim.random w:mut) > 200
+		steeper = true
+	else
+		tall dy.abs
+		wide dx.abs
+		steeper = tall > wide
+	if steeper
+		kept first
+		first = second
+		second = kept
+	if first == turnaround
+		first = NODIR
+	if second == turnaround
+		second = NODIR
+	for way in [first, second, olddir]
+		if way != NODIR
+			if walk_to w:mut acts id way
+				ret
+	forward math.bit_and (sim.random w:mut) 1
+	for i in 0..7
+		way i if forward != 0 else 7 - i
+		if way != turnaround
+			if walk_to w:mut acts id way
+				ret
+	if turnaround != NODIR
+		if walk_to w:mut acts id turnaround
+			ret
+	head w:mut id NODIR
+
+// --- sight and range ---------------------------------------------------------
+
+fn look_for_players w(sim.World):mut id(mem.Id<sim.Mobj>) allaround(bool) -> bool
+	at 0
+	if :found w.mobjs.get id
+		at = found.lastlook
+	stop math.bit_and (at - 1) 3
+	looked 0
+	for _ in 1..12
+		if at == 0
+			if looked == 2 or stop == 0
+				break
+			looked += 1
+			hands w.player.mo
+			if w.player.health > 0 and (sees w:mut id hands)
+				if allaround or (notices w id hands)
+					if :slot w.mobjs:mut.get_mut id
+						slot.target = hands
+					ret true
+		at = math.bit_and (at + 1) 3
+		if :slot w.mobjs:mut.get_mut id
+			slot.lastlook = at
+	ret false
+
+// What is ahead is noticed at any distance, what is behind only when close.
+fn notices w(sim.World):ref id(mem.Id<sim.Mobj>) hands(mem.Id<sim.Mobj>) -> bool
+	mo sim.body w id
+	it sim.body w hands
+	angle fixed.turn ((fixed.point_angle (it.x - mo.x) (it.y - mo.y)) - mo.angle)
+	if angle > fixed.ANG90 and angle < fixed.ANG270
+		ret (p_maputl.approx_distance (it.x - mo.x) (it.y - mo.y)) <= sim.MELEERANGE
+	ret true
+
+fn check_melee w(sim.World):mut id(mem.Id<sim.Mobj>) -> bool
+	mo sim.body w id
+	if !(sim.alive w mo.target)
+		ret false
+	it sim.body w mo.target
+	away p_maputl.approx_distance (it.x - mo.x) (it.y - mo.y)
+	reach sim.MELEERANGE - 20 * fixed.FRACUNIT + (info.kind it.kind).radius
+	if away >= reach
+		ret false
+	ret sees w:mut id mo.target
+
+// The farther the target, the less likely a monster is to shoot.
+fn check_missile w(sim.World):mut id(mem.Id<sim.Mobj>) -> bool
+	mo sim.get w id
+	if !(sees w:mut id mo.target)
+		ret false
+	mo = sim.get w id
+	if sim.any_bit mo.flags info.MF_JUSTHIT
+		drop_flags w:mut id info.MF_JUSTHIT
+		ret true
+	if mo.reactiontime != 0
+		ret false
+	it sim.body w mo.target
+	away (p_maputl.approx_distance (mo.x - it.x) (mo.y - it.y)) - 64 * fixed.FRACUNIT
+	if (info.kind mo.kind).meleestate == 0
+		away -= 128 * fixed.FRACUNIT
+	away = away.shift_right 16
+	if mo.kind == info.MT_VILE and away > 14 * 64
+		ret false
+	if mo.kind == info.MT_UNDEAD
+		if away < 196
+			ret false
+		away = away.shift_right 1
+	if mo.kind == info.MT_CYBORG or mo.kind == info.MT_SPIDER or mo.kind == info.MT_SKULL
+		away = away.shift_right 1
+	away = away min 200
+	if mo.kind == info.MT_CYBORG
+		away = away min 160
+	ret (sim.random w:mut) >= away
+
+// --- waking and chasing ------------------------------------------------------
+
+fn loud w(sim.World):mut id(mem.Id<sim.Mobj>) sfx(int)
+	kind (sim.body w id).kind
+	// The two giants are heard everywhere.
+	if kind == info.MT_SPIDER or kind == info.MT_CYBORG
+		sim.local_sound w:mut sfx
+	else
+		sim.sound w:mut sfx id
+
+fn wake w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	mo sim.body w id
+	made info.kind mo.kind
+	sfx made.seesound
+	if sfx != 0
+		if sfx >= info.SFX_POSIT1 and sfx <= info.SFX_POSIT3
+			sfx = info.SFX_POSIT1 + (sim.random w:mut) % 3
+		elif sfx >= info.SFX_BGSIT1 and sfx <= info.SFX_BGSIT2
+			sfx = info.SFX_BGSIT1 + (sim.random w:mut) % 2
+		loud w:mut id sfx
+	set w:mut acts id made.seestate
+
+fn look w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	if :slot w.mobjs:mut.get_mut id
+		slot.threshold = 0
+	mo sim.body w id
+	heard(mem.Id<sim.Mobj>) mem.Id<sim.Mobj>
+	if :found w.soundtargets.(mo.sector)
+		heard = found
+	if (sim.alive w heard) and (sim.any_bit (sim.body w heard).flags info.MF_SHOOTABLE)
+		if :slot w.mobjs:mut.get_mut id
+			slot.target = heard
+		// One that lies in ambush waits until it also sees.
+		if !(sim.any_bit mo.flags info.MF_AMBUSH)
+			wake w:mut acts id
+			ret
+		if sees w:mut id heard
+			wake w:mut acts id
+			ret
+	if look_for_players w:mut id false
+		wake w:mut acts id
+
+fn chase w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	mo sim.body w id
+	made info.kind mo.kind
+	isSpent !(sim.alive w mo.target) or (sim.body w mo.target).health <= 0
+	if :slot w.mobjs:mut.get_mut id
+		if slot.reactiontime != 0
+			slot.reactiontime -= 1
+		if slot.threshold != 0
+			if isSpent
+				slot.threshold = 0
+			else
+				slot.threshold -= 1
+		// Turns its picture towards the way it walks, an eighth at a time.
+		if slot.movedir < NODIR
+			angle slot.angle - slot.angle % EIGHTH
+			delta fixed.turn (angle - slot.movedir * EIGHTH)
+			if delta != 0
+				if delta < fixed.ANG180
+					angle -= EIGHTH
+				else
+					angle += EIGHTH
+			slot.angle = fixed.turn angle
+	if !(sim.alive w mo.target) or !(sim.any_bit (sim.body w mo.target).flags info.MF_SHOOTABLE)
+		if look_for_players w:mut id true
+			ret
+		set w:mut acts id made.spawnstate
+		ret
+	nightmare w.skill == sim.SK_NIGHTMARE
+	// Never two attacks in a row.
+	if sim.any_bit mo.flags info.MF_JUSTATTACKED
+		drop_flags w:mut id info.MF_JUSTATTACKED
+		if !nightmare
+			new_chase_dir w:mut acts id
+		ret
+	if made.meleestate != 0 and (check_melee w:mut id)
+		if made.attacksound != 0
+			sim.sound w:mut made.attacksound id
+		set w:mut acts id made.meleestate
+		ret
+	if made.missilestate != 0 and (nightmare or mo.movecount == 0)
+		if check_missile w:mut id
+			set w:mut acts id made.missilestate
+			add_flags w:mut id info.MF_JUSTATTACKED
+			ret
+	left -1
+	if :slot w.mobjs:mut.get_mut id
+		slot.movecount -= 1
+		left = slot.movecount
+	lost left < 0
+	if !lost
+		lost = !(move w:mut acts id)
+	if lost
+		new_chase_dir w:mut acts id
+	if made.activesound != 0 and (sim.random w:mut) < 3
+		sim.sound w:mut made.activesound id
+
+fn face w(sim.World):mut id(mem.Id<sim.Mobj>)
+	mo sim.body w id
+	if !(sim.alive w mo.target)
+		ret
+	it sim.body w mo.target
+	angle fixed.point_angle (it.x - mo.x) (it.y - mo.y)
+	// Something hard to see is faced badly.
+	if sim.any_bit it.flags info.MF_SHADOW
+		angle = fixed.turn (angle + (sim.spread w:mut) * 2097152)
+	if :slot w.mobjs:mut.get_mut id
+		slot.flags = sim.clear_bit slot.flags info.MF_AMBUSH
+		slot.angle = angle
+
+// --- attacks -----------------------------------------------------------------
+
+fn bullets w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) sfx(int) pellets(int)
+	if !(sim.alive w (sim.body w id).target)
+		ret
+	face w:mut id
+	sim.sound w:mut sfx id
+	facing (sim.body w id).angle
+	found p_map.aim w:mut id facing sim.MISSILERANGE
+	for _ in 1..pellets
+		angle fixed.turn (facing + (sim.spread w:mut) * 1048576)
+		power ((sim.random w:mut) % 5 + 1) * 3
+		p_map.shoot w:mut acts id angle sim.MISSILERANGE found.slope power
+		p_switch.act_on_crossed w:mut acts
+
+fn refire w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) chance(int)
+	face w:mut id
+	if (sim.random w:mut) < chance
+		ret
+	mo sim.body w id
+	lost !(sim.alive w mo.target) or (sim.body w mo.target).health <= 0
+	if !lost
+		lost = !(sees w:mut id mo.target)
+	if lost
+		set w:mut acts id (info.kind mo.kind).seestate
+
+fn throw w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) kind(int) -> mem.Id<sim.Mobj>
+	target (sim.body w id).target
+	ret p_move.spawn_missile w:mut acts id target kind
+
+fn hurt w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) power(int)
+	target (sim.body w id).target
+	p_inter.damage w:mut acts target id id power
+
+// A claw when close, else the thing it throws (0 for one that only claws).
+fn claw_or_throw w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) sides(int) factor(int) sfx(int) kind(int)
+	if check_melee w:mut id
+		if sfx != 0
+			sim.sound w:mut sfx id
+		hurt w:mut acts id (((sim.random w:mut) % sides + 1) * factor)
+	elif kind != 0
+		_ throw w:mut acts id kind
+
+// --- the revenant ------------------------------------------------------------
+
+fn skel_missile w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	if !(sim.alive w (sim.body w id).target)
+		ret
+	face w:mut id
+	// The launcher sits on the shoulder.
+	mo sim.get w id
+	mo.z += 16 * fixed.FRACUNIT
+	sim.save w:mut id mo
+	shot throw w:mut acts id info.MT_TRACER
+	mo = sim.get w id
+	mo.z -= 16 * fixed.FRACUNIT
+	sim.save w:mut id mo
+	it sim.get w shot
+	it.x += it.momx
+	it.y += it.momy
+	it.tracer = mo.target
+	sim.save w:mut shot it
+
+// The shot that follows, leaving smoke.
+fn tracer w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	if (math.bit_and w.leveltime 3) != 0
+		ret
+	mo sim.get w id
+	p_mobj.spawn_puff w:mut acts mo.x mo.y mo.z
+	smoke p_mobj.spawn w:mut (mo.x - mo.momx) (mo.y - mo.momy) mo.z info.MT_SMOKE
+	cloud sim.get w smoke
+	cloud.momz = fixed.FRACUNIT
+	sim.save w:mut smoke cloud
+	p_mobj.jitter w:mut smoke
+	mo = sim.get w id
+	if !(sim.alive w mo.tracer)
+		ret
+	goal sim.body w mo.tracer
+	if goal.health <= 0
+		ret
+	exact fixed.point_angle (goal.x - mo.x) (goal.y - mo.y)
+	if exact != mo.angle
+		if (fixed.turn (exact - mo.angle)) > fixed.ANG180
+			mo.angle = fixed.turn (mo.angle - TRACE_TURN)
+			if (fixed.turn (exact - mo.angle)) < fixed.ANG180
+				mo.angle = exact
+		else
+			mo.angle = fixed.turn (mo.angle + TRACE_TURN)
+			if (fixed.turn (exact - mo.angle)) > fixed.ANG180
+				mo.angle = exact
+	speed (info.kind mo.kind).speed
+	fine mo.angle.shift_right fixed.ANGLETOFINESHIFT
+	mo.momx = fixed.mul speed (fixed.cosine fine)
+	mo.momy = fixed.mul speed (fixed.sine fine)
+	steps ((p_maputl.approx_distance (goal.x - mo.x) (goal.y - mo.y)) / (speed max 1)) max 1
+	slope (goal.z + 40 * fixed.FRACUNIT - mo.z) / steps
+	if slope < mo.momz
+		mo.momz -= fixed.FRACUNIT / 8
+	else
+		mo.momz += fixed.FRACUNIT / 8
+	sim.save w:mut id mo
+
+// --- the arch-vile -----------------------------------------------------------
+
+// A body it can raise where it is about to step.
+fn corpse_near w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) x(int) y(int) -> mem.Id<sim.Mobj>
+	orgx w.map.blockorgx
+	orgy w.map.blockorgy
+	wide sim.MAXRADIUS * 2
+	for bx in ((x - orgx - wide).shift_right p_maputl.BLOCKSHIFT)..((x - orgx + wide).shift_right p_maputl.BLOCKSHIFT)
+		for by in ((y - orgy - wide).shift_right p_maputl.BLOCKSHIFT)..((y - orgy + wide).shift_right p_maputl.BLOCKSHIFT)
+			for other in (p_maputl.block_things w bx by)
+				it sim.get w other
+				if !(sim.any_bit it.flags info.MF_CORPSE) or it.tics != -1
+					next
+				made info.kind it.kind
+				if made.raisestate == 0
+					next
+				reach made.radius + (info.kind info.MT_VILE).radius
+				if (it.x - x).abs > reach or (it.y - y).abs > reach
+					next
+				it.momx = 0
+				it.momy = 0
+				tall it.height
+				it.height = tall * 4
+				sim.save w:mut other it
+				hits(list<int>) []
+				clip p_map.check_position w:mut acts other it.x it.y hits:mut
+				back sim.get w other
+				back.height = tall
+				sim.save w:mut other back
+				if clip.ok
+					ret other
+	ret mem.Id<sim.Mobj>
+
+fn vile_chase w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	mo sim.get w id
+	if mo.movedir != NODIR
+		speed (info.kind mo.kind).speed
+		body corpse_near w:mut acts (mo.x + speed * (step_x mo.movedir)) (mo.y + speed * (step_y mo.movedir))
+		if sim.alive w body
+			mo = sim.get w id
+			kept mo.target
+			mo.target = body
+			sim.save w:mut id mo
+			face w:mut id
+			mo = sim.get w id
+			mo.target = kept
+			sim.save w:mut id mo
+			set w:mut acts id info.S_VILE_HEAL1
+			sim.sound w:mut info.SFX_SLOP body
+			made info.kind (sim.body w body).kind
+			set w:mut acts body made.raisestate
+			it sim.get w body
+			it.height = it.height * 4
+			it.flags = made.flags
+			it.health = made.spawnhealth
+			it.target = mem.Id<sim.Mobj>
+			sim.save w:mut body it
+			ret
+	chase w:mut acts id
+
+// The flames stay in front of their victim while the arch-vile sees it.
+fn hold_fire w(sim.World):mut id(mem.Id<sim.Mobj>)
+	mo sim.get w id
+	if !(sim.alive w mo.tracer)
+		ret
+	if !(sees w:mut mo.target mo.tracer)
+		ret
+	it sim.body w mo.tracer
+	fine it.angle.shift_right fixed.ANGLETOFINESHIFT
+	p_maputl.unset_position w:mut id
+	mo = sim.get w id
+	mo.x = it.x + (fixed.mul (24 * fixed.FRACUNIT) (fixed.cosine fine))
+	mo.y = it.y + (fixed.mul (24 * fixed.FRACUNIT) (fixed.sine fine))
+	mo.z = it.z
+	sim.save w:mut id mo
+	p_maputl.set_position w:mut id
+
+fn vile_target w(sim.World):mut id(mem.Id<sim.Mobj>)
+	mo sim.get w id
+	if !(sim.alive w mo.target)
+		ret
+	face w:mut id
+	mo = sim.get w id
+	victim mo.target
+	it sim.body w victim
+	// The original gives x for y here; the flame takes its floor from that wrong place.
+	fire p_mobj.spawn w:mut it.x it.x it.z info.MT_FIRE
+	mo = sim.get w id
+	mo.tracer = fire
+	sim.save w:mut id mo
+	flames sim.get w fire
+	flames.target = id
+	flames.tracer = victim
+	sim.save w:mut fire flames
+	hold_fire w:mut fire
+
+fn vile_attack w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	mo sim.get w id
+	if !(sim.alive w mo.target)
+		ret
+	face w:mut id
+	mo = sim.get w id
+	if !(sees w:mut id mo.target)
+		ret
+	sim.sound w:mut info.SFX_BAREXP id
+	victim mo.target
+	p_inter.damage w:mut acts victim id id 20
+	it sim.get w victim
+	mass (info.kind it.kind).mass max 1
+	it.momz = 1000 * fixed.FRACUNIT / mass
+	sim.save w:mut victim it
+	mo = sim.get w id
+	if !(sim.alive w mo.tracer)
+		ret
+	fine mo.angle.shift_right fixed.ANGLETOFINESHIFT
+	flames sim.get w mo.tracer
+	flames.x = it.x - (fixed.mul (24 * fixed.FRACUNIT) (fixed.cosine fine))
+	flames.y = it.y - (fixed.mul (24 * fixed.FRACUNIT) (fixed.sine fine))
+	sim.save w:mut mo.tracer flames
+	p_map.radius_attack w:mut acts mo.tracer id 70
+
+// --- the mancubus ------------------------------------------------------------
+
+fn steer w(sim.World):mut id(mem.Id<sim.Mobj>) by(int)
+	mo sim.get w id
+	mo.angle = fixed.turn (mo.angle + by)
+	fine mo.angle.shift_right fixed.ANGLETOFINESHIFT
+	speed (info.kind mo.kind).speed
+	mo.momx = fixed.mul speed (fixed.cosine fine)
+	mo.momy = fixed.mul speed (fixed.sine fine)
+	sim.save w:mut id mo
+
+fn fat_attack w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) turn_by(int) bend(int)
+	face w:mut id
+	if turn_by != 0
+		mo sim.get w id
+		mo.angle = fixed.turn (mo.angle + turn_by)
+		sim.save w:mut id mo
+	if turn_by != 0
+		_ throw w:mut acts id info.MT_FATSHOT
+		shot throw w:mut acts id info.MT_FATSHOT
+		steer w:mut shot bend
+	else
+		left throw w:mut acts id info.MT_FATSHOT
+		steer w:mut left (-bend)
+		right throw w:mut acts id info.MT_FATSHOT
+		steer w:mut right bend
+
+// --- skulls ------------------------------------------------------------------
+
+fn skull_attack w(sim.World):mut id(mem.Id<sim.Mobj>)
+	mo sim.get w id
+	if !(sim.alive w mo.target)
+		ret
+	add_flags w:mut id info.MF_SKULLFLY
+	sfx (info.kind mo.kind).attacksound
+	sim.sound w:mut sfx id
+	face w:mut id
+	mo = sim.get w id
+	goal sim.body w mo.target
+	fine mo.angle.shift_right fixed.ANGLETOFINESHIFT
+	mo.momx = fixed.mul SKULL_SPEED (fixed.cosine fine)
+	mo.momy = fixed.mul SKULL_SPEED (fixed.sine fine)
+	steps ((p_maputl.approx_distance (goal.x - mo.x) (goal.y - mo.y)) / SKULL_SPEED) max 1
+	mo.momz = (goal.z + (goal.height.shift_right 1) - mo.z) / steps
+	sim.save w:mut id mo
+
+fn count_kind w(sim.World):ref kind(int) -> int
+	count 0
+	for thinker in w.thinkers
+		if !thinker.ismover and (sim.alive w thinker.mobj)
+			if (sim.body w thinker.mobj).kind == kind
+				count += 1
+	ret count
+
+fn spit_skull w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) angle(int)
+	if (count_kind w info.MT_SKULL) > 20
+		ret
+	mo sim.body w id
+	fine angle.shift_right fixed.ANGLETOFINESHIFT
+	ahead 4 * fixed.FRACUNIT + 3 * ((info.kind mo.kind).radius + (info.kind info.MT_SKULL).radius) / 2
+	x mo.x + (fixed.mul ahead (fixed.cosine fine))
+	y mo.y + (fixed.mul ahead (fixed.sine fine))
+	skull p_mobj.spawn w:mut x y (mo.z + 8 * fixed.FRACUNIT) info.MT_SKULL
+	// One born inside a wall dies at once.
+	if !(p_map.try_move w:mut acts skull x y).ok
+		p_inter.damage w:mut acts skull id id 10000
+		ret
+	p_switch.act_on_crossed w:mut acts
+	it sim.get w skull
+	it.target = (sim.body w id).target
+	sim.save w:mut skull it
+	skull_attack w:mut skull
+
+// --- dying -------------------------------------------------------------------
+
+fn scream w(sim.World):mut id(mem.Id<sim.Mobj>)
+	sfx (info.kind (sim.body w id).kind).deathsound
+	if sfx == 0
+		ret
+	if sfx >= info.SFX_PODTH1 and sfx <= info.SFX_PODTH3
+		sfx = info.SFX_PODTH1 + (sim.random w:mut) % 3
+	elif sfx >= info.SFX_BGDTH1 and sfx <= info.SFX_BGDTH2
+		sfx = info.SFX_BGDTH1 + (sim.random w:mut) % 2
+	loud w:mut id sfx
+
+// Whether it was the last of its kind.
+fn last_one w(sim.World):ref id(mem.Id<sim.Mobj>) -> bool
+	kind (sim.body w id).kind
+	for thinker in w.thinkers
+		if thinker.ismover or thinker.mobj == id or !(sim.alive w thinker.mobj)
+			next
+		it sim.body w thinker.mobj
+		if it.kind == kind and it.health > 0
+			ret false
+	ret true
+
+fn keen_die w(sim.World):mut id(mem.Id<sim.Mobj>)
+	drop_flags w:mut id info.MF_SOLID
+	if last_one w id
+		_ p_spec.do_door w:mut 666 p_spec.DOOR_OPEN
+
+// Some maps go on when their bosses are dead.
+fn boss_death w(sim.World):mut id(mem.Id<sim.Mobj>)
+	kind (sim.body w id).kind
+	due false
+	if w.commercial
+		due = w.gamemap == 7 and (kind == info.MT_FATSO or kind == info.MT_BABY)
+	elif w.episode == 1
+		due = w.gamemap == 8 and kind == info.MT_BRUISER
+	elif w.episode == 2
+		due = w.gamemap == 8 and kind == info.MT_CYBORG
+	elif w.episode == 3
+		due = w.gamemap == 8 and kind == info.MT_SPIDER
+	elif w.episode == 4
+		due = (w.gamemap == 6 and kind == info.MT_CYBORG) or (w.gamemap == 8 and kind == info.MT_SPIDER)
+	else
+		due = w.gamemap == 8
+	if !due or w.player.health <= 0 or !(last_one w id)
+		ret
+	if w.commercial
+		if kind == info.MT_FATSO
+			_ p_spec.do_floor_tagged w:mut 666 p_spec.FLOOR_LOWEST -1
+		else
+			_ p_spec.do_floor_tagged w:mut 667 p_spec.FLOOR_TEXTURE -1
+		ret
+	if w.episode == 1
+		_ p_spec.do_floor_tagged w:mut 666 p_spec.FLOOR_LOWEST -1
+		ret
+	if w.episode == 4
+		if w.gamemap == 6
+			_ p_spec.do_door w:mut 666 p_spec.DOOR_BLAZE_OPEN
+		else
+			_ p_spec.do_floor_tagged w:mut 666 p_spec.FLOOR_LOWEST -1
+		ret
+	w.exit = 1
+
+// --- the last boss -----------------------------------------------------------
+
+fn brain_awake w(sim.World):mut
+	targets(list<mem.Id<sim.Mobj>>) []
+	for thinker in w.thinkers
+		if !thinker.ismover and (sim.alive w thinker.mobj)
+			if (sim.body w thinker.mobj).kind == info.MT_BOSSTARGET
+				targets add thinker.mobj
+	w.braintargets = targets
+	w.braintargeton = 0
+	sim.local_sound w:mut info.SFX_BOSSIT
+
+fn burst w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) x(int) y(int)
+	z 128 + (sim.random w:mut) * 2 * fixed.FRACUNIT
+	rocket p_mobj.spawn w:mut x y z info.MT_ROCKET
+	it sim.get w rocket
+	it.momz = (sim.random w:mut) * 512
+	sim.save w:mut rocket it
+	set w:mut acts rocket info.S_BRAINEXPLODE1
+	if !(sim.alive w rocket)
+		ret
+	it = sim.get w rocket
+	it.tics = (it.tics - (math.bit_and (sim.random w:mut) 7)) max 1
+	sim.save w:mut rocket it
+
+fn brain_scream w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	mo sim.body w id
+	for i in 0..64
+		burst w:mut acts (mo.x - 196 * fixed.FRACUNIT + i * 8 * fixed.FRACUNIT) (mo.y - 320 * fixed.FRACUNIT)
+	sim.local_sound w:mut info.SFX_BOSDTH
+
+fn brain_spit w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	w.braineasy = math.bit_xor w.braineasy 1
+	if w.skill <= sim.SK_EASY and w.braineasy == 0
+		ret
+	count w.braintargets.len
+	if count == 0
+		ret
+	goal w.braintargets.(w.braintargeton % count) or ret
+	target goal
+	w.braintargeton = (w.braintargeton + 1) % count
+	cube p_move.spawn_missile w:mut acts id target info.MT_SPAWNSHOT
+	it sim.get w cube
+	if !(sim.alive w cube)
+		ret
+	it.target = target
+	// How many of its steps the flight takes.
+	mo sim.body w id
+	spot sim.body w target
+	tics (info.state it.state).tics max 1
+	if it.momy != 0
+		it.reactiontime = (spot.y - mo.y) / it.momy / tics
+	sim.save w:mut cube it
+	sim.local_sound w:mut info.SFX_BOSPIT
+
+fn hatched roll(int) -> int
+	if roll < 50
+		ret info.MT_TROOP
+	if roll < 90
+		ret info.MT_SERGEANT
+	if roll < 120
+		ret info.MT_SHADOWS
+	if roll < 130
+		ret info.MT_PAIN
+	if roll < 160
+		ret info.MT_HEAD
+	if roll < 162
+		ret info.MT_VILE
+	if roll < 172
+		ret info.MT_UNDEAD
+	if roll < 192
+		ret info.MT_BABY
+	if roll < 222
+		ret info.MT_FATSO
+	if roll < 246
+		ret info.MT_KNIGHT
+	ret info.MT_BRUISER
+
+fn spawn_fly w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	mo sim.get w id
+	mo.reactiontime -= 1
+	sim.save w:mut id mo
+	if mo.reactiontime != 0
+		ret
+	spot sim.body w mo.target
+	fog p_mobj.spawn w:mut spot.x spot.y spot.z info.MT_SPAWNFIRE
+	sim.sound w:mut info.SFX_TELEPT fog
+	born p_mobj.spawn w:mut spot.x spot.y spot.z (hatched (sim.random w:mut))
+	if look_for_players w:mut born true
+		set w:mut acts born (info.kind (sim.body w born).kind).seestate
+	it sim.body w born
+	_ p_map.teleport_move w:mut acts born it.x it.y
+	p_mobj.remove w:mut id
+
+fn bfg_spray w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>)
+	mo sim.body w id
+	shooter mo.target
+	for i in 0..39
+		angle fixed.turn (mo.angle - EIGHTH + 26843545 * i)
+		found p_map.aim w:mut shooter angle (16 * 64 * fixed.FRACUNIT)
+		if !(sim.alive w found.target)
+			next
+		it sim.body w found.target
+		_ p_mobj.spawn w:mut it.x it.y (it.z + (it.height.shift_right 2)) info.MT_EXTRABFG
+		power 0
+		for _ in 1..15
+			power += (math.bit_and (sim.random w:mut) 7) + 1
+		p_inter.damage w:mut acts found.target shooter shooter power
+
+fn noise w(sim.World):mut id(mem.Id<sim.Mobj>) sfx(int)
+	sim.sound w:mut sfx id
+
+// Everything an object can do when a state of its own begins.
+fn:pub mobj_action w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) action(int)
+	if action == info.A_Look
+		look w:mut acts id
+	elif action == info.A_Chase
+		chase w:mut acts id
+	elif action == info.A_FaceTarget
+		face w:mut id
+	elif action == info.A_Pain
+		sfx (info.kind (sim.body w id).kind).painsound
+		if sfx != 0
+			noise w:mut id sfx
+	elif action == info.A_Scream
+		scream w:mut id
+	elif action == info.A_XScream
+		noise w:mut id info.SFX_SLOP
+	elif action == info.A_PlayerScream
+		noise w:mut id (info.SFX_PDIEHI if w.commercial and (sim.body w id).health < -50 else info.SFX_PLDETH)
+	elif action == info.A_Fall
+		drop_flags w:mut id info.MF_SOLID
+	elif action == info.A_Explode
+		target (sim.body w id).target
+		p_map.radius_attack w:mut acts id target 128
+	elif action == info.A_PosAttack
+		bullets w:mut acts id info.SFX_PISTOL 1
+	elif action == info.A_SPosAttack
+		bullets w:mut acts id info.SFX_SHOTGN 3
+	elif action == info.A_CPosAttack
+		bullets w:mut acts id info.SFX_SHOTGN 1
+	elif action == info.A_CPosRefire
+		refire w:mut acts id 40
+	elif action == info.A_SpidRefire
+		refire w:mut acts id 10
+	elif action == info.A_TroopAttack
+		face w:mut id
+		claw_or_throw w:mut acts id 8 3 info.SFX_CLAW info.MT_TROOPSHOT
+	elif action == info.A_SargAttack
+		face w:mut id
+		claw_or_throw w:mut acts id 10 4 0 0
+	elif action == info.A_HeadAttack
+		face w:mut id
+		claw_or_throw w:mut acts id 6 10 0 info.MT_HEADSHOT
+	elif action == info.A_BruisAttack
+		claw_or_throw w:mut acts id 8 10 info.SFX_CLAW info.MT_BRUISERSHOT
+	elif action == info.A_BspiAttack
+		face w:mut id
+		_ throw w:mut acts id info.MT_ARACHPLAZ
+	elif action == info.A_CyberAttack
+		face w:mut id
+		_ throw w:mut acts id info.MT_ROCKET
+	elif action == info.A_SkullAttack
+		skull_attack w:mut id
+	elif action == info.A_SkelMissile
+		skel_missile w:mut acts id
+	elif action == info.A_Tracer
+		tracer w:mut acts id
+	elif action == info.A_SkelWhoosh
+		face w:mut id
+		noise w:mut id info.SFX_SKESWG
+	elif action == info.A_SkelFist
+		face w:mut id
+		claw_or_throw w:mut acts id 10 6 info.SFX_SKEPCH 0
+	elif action == info.A_VileChase
+		vile_chase w:mut acts id
+	elif action == info.A_VileStart
+		noise w:mut id info.SFX_VILATK
+	elif action == info.A_VileTarget
+		vile_target w:mut id
+	elif action == info.A_VileAttack
+		vile_attack w:mut acts id
+	elif action == info.A_StartFire
+		noise w:mut id info.SFX_FLAMST
+		hold_fire w:mut id
+	elif action == info.A_Fire
+		hold_fire w:mut id
+	elif action == info.A_FireCrackle
+		noise w:mut id info.SFX_FLAME
+		hold_fire w:mut id
+	elif action == info.A_FatRaise
+		face w:mut id
+		noise w:mut id info.SFX_MANATK
+	elif action == info.A_FatAttack1
+		fat_attack w:mut acts id FAT_SPREAD FAT_SPREAD
+	elif action == info.A_FatAttack2
+		fat_attack w:mut acts id (-FAT_SPREAD) (-FAT_SPREAD * 2)
+	elif action == info.A_FatAttack3
+		fat_attack w:mut acts id 0 (FAT_SPREAD / 2)
+	elif action == info.A_PainAttack
+		face w:mut id
+		spit_skull w:mut acts id (sim.body w id).angle
+	elif action == info.A_PainDie
+		drop_flags w:mut id info.MF_SOLID
+		angle (sim.body w id).angle
+		for quarter in 1..3
+			spit_skull w:mut acts id (fixed.turn (angle + quarter * fixed.ANG90))
+	elif action == info.A_Hoof
+		noise w:mut id info.SFX_HOOF
+		chase w:mut acts id
+	elif action == info.A_Metal
+		noise w:mut id info.SFX_METAL
+		chase w:mut acts id
+	elif action == info.A_BabyMetal
+		noise w:mut id info.SFX_BSPWLK
+		chase w:mut acts id
+	elif action == info.A_KeenDie
+		keen_die w:mut id
+	elif action == info.A_BossDeath
+		boss_death w:mut id
+	elif action == info.A_BrainAwake
+		brain_awake w:mut
+	elif action == info.A_BrainPain
+		sim.local_sound w:mut info.SFX_BOSPN
+	elif action == info.A_BrainScream
+		brain_scream w:mut acts id
+	elif action == info.A_BrainExplode
+		mo sim.body w id
+		x mo.x + (sim.spread w:mut) * 2048
+		burst w:mut acts x mo.y
+	elif action == info.A_BrainDie
+		w.exit = 1
+	elif action == info.A_BrainSpit
+		brain_spit w:mut acts id
+	elif action == info.A_SpawnSound
+		noise w:mut id info.SFX_BOSCUB
+		spawn_fly w:mut acts id
+	elif action == info.A_SpawnFly
+		spawn_fly w:mut acts id
+	elif action == info.A_BFGSpray
+		bfg_spray w:mut acts id

@@ -1,0 +1,94 @@
+// The loops that put pixels on the screen: columns of walls and things, rows of floors.
+// Ported from r_draw.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/math
+use std/mem
+use src/r_state
+use src/video
+use src/wad
+
+// Which way the shimmer looks from each of its 50 steps: a row up or down.
+FUZZ:const "+-+-++-++-+++-++++----+--++++-+-++--++----++-++-+"
+
+fn light colormaps(buf<u8>):ref colormap(int) color(u8) -> u8
+	ret colormaps.get (colormap + color.to_int) or 0
+
+fn place view(r_state.View):ref x(int) y(int) -> int
+	ret (view.windowy + y) * 320 + view.windowx + x
+
+// A column of a texture of `rows` pixels that begins at `base` of `source` and repeats.
+fn:pub wall_column screen(video.Screen):mut view(r_state.View):ref colormaps(buf<u8>):ref colormap(int) x(int) yl(int) yh(int) iscale(int) texturemid(int) source(buf<u8>):ref base(int) rows(int)
+	if yh < yl or rows < 1
+		ret
+	frac texturemid + (yl - view.centery) * iscale
+	to place view x yl
+	for _ in yl..yh
+		row (frac.shift_right 16).bit_and 127
+		if row >= rows
+			row %= rows
+		color source.get (base + row) or 0
+		_ screen.pixels.write<u8> to (light colormaps colormap color)
+		to += 320
+		frac += iscale
+
+// A run of pixels between two holes: it does not repeat, its ends stretch instead.
+fn:pub run_column screen(video.Screen):mut view(r_state.View):ref colormaps(buf<u8>):ref colormap(int) x(int) yl(int) yh(int) iscale(int) texturemid(int) source(buf<u8>):ref base(int) rows(int)
+	if yh < yl or rows < 1
+		ret
+	frac texturemid + (yl - view.centery) * iscale
+	to place view x yl
+	for _ in yl..yh
+		row ((frac.shift_right 16) max 0) min (rows - 1)
+		color source.get (base + row) or 0
+		_ screen.pixels.write<u8> to (light colormaps colormap color)
+		to += 320
+		frac += iscale
+
+// What cannot be seen: the pixels above and below, one shade darker.
+fn:pub fuzz_column screen(video.Screen):mut frame(r_state.Frame):mut colormaps(buf<u8>):ref x(int) yl(int) yh(int)
+	top yl max 1
+	bottom yh min (frame.view.height - 2)
+	if bottom < top
+		ret
+	steps FUZZ.to_buf
+	to place frame.view x top
+	for _ in top..bottom
+		step steps.get frame.fuzzpos or 43
+		from to + (320 if step == 43 else -320)
+		color screen.pixels.get from or 0
+		_ screen.pixels.write<u8> to (light colormaps (6 * 256) color)
+		frame.fuzzpos = (frame.fuzzpos + 1) % steps.len
+		to += 320
+
+// A row of a floor or a ceiling, taken from the 64×64 flat that begins at `base`.
+fn:pub span screen(video.Screen):mut view(r_state.View):ref colormaps(buf<u8>):ref colormap(int) y(int) x1(int) x2(int) xfrac(int) yfrac(int) xstep(int) ystep(int) source(buf<u8>):ref base(int)
+	across xfrac
+	down yfrac
+	to place view x1 y
+	for _ in x1..x2
+		spot (down.shift_right 10).bit_and 4032
+		spot += (across.shift_right 16).bit_and 63
+		color source.get (base + spot) or 0
+		_ screen.pixels.write<u8> to (light colormaps colormap color)
+		to += 1
+		across += xstep
+		down += ystep
+
+// The posts of one column of a patch, between the two lines that hide it. A colour map of -1 shimmers.
+fn:pub patch_column screen(video.Screen):mut frame(r_state.Frame):mut colormaps(buf<u8>):ref colormap(int) x(int) bytes(buf<u8>):ref post_at(int) topscreen(int) scale(int) iscale(int) texturemid(int) floorline(int) ceilingline(int)
+	post post_at
+	loop
+		delta wad.u8_at bytes post
+		if delta == 255 or post >= bytes.len
+			break
+		length wad.u8_at bytes (post + 1)
+		top topscreen + scale * delta
+		yl (top + 65535).shift_right 16
+		yh (top + scale * length - 1).shift_right 16
+		yh = yh min (floorline - 1)
+		yl = yl max (ceilingline + 1)
+		if yl <= yh
+			if colormap < 0
+				fuzz_column screen:mut frame:mut colormaps x yl yh
+			else
+				run_column screen:mut frame.view colormaps colormap x yl yh iscale (texturemid - delta * 65536) bytes (post + 3) length
+		post += length + 4

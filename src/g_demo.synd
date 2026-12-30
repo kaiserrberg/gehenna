@@ -1,0 +1,42 @@
+// A recorded game from the WAD: the orders of one player, tic by tic. Ported from g_game.c,
+// Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/io
+use src/wad
+use src/sim
+
+VERSION:const 109
+END:const 128
+// Orders with this bit pause or save the game; they move nobody.
+SPECIAL:const 128
+
+struct:pub Demo
+	skill(int):pub
+	episode(int):pub
+	gamemap(int):pub
+	orders(list<sim.Cmd>):pub
+
+fn signed byte(int) -> int
+	ret byte - 256 if byte > 127 else byte
+
+fn:pub:safe read wad_file(wad.Wad):ref name(str):ref -> Demo
+	// A name that ends in .lmp is a file beside the WAD.
+	bytes(buf<u8>) buf<u8>
+	if name.ends ".lmp"
+		file io.open:pass name
+		bytes = file:mut.read_all:pass
+	else
+		bytes = wad.data wad_file (wad.need:pass wad_file name)
+	if bytes.len < 14 or (wad.u8_at bytes 0) != VERSION
+		fail Error "demo" "{name} is not a game of version 1.9"
+	for other in 10..12
+		if (wad.u8_at bytes other) != 0
+			fail Error "demo" "{name} is a game of several players"
+	orders(list<sim.Cmd>) []
+	at 13
+	while at + 3 < bytes.len and (wad.u8_at bytes at) != END
+		buttons wad.u8_at bytes (at + 3)
+		if buttons >= SPECIAL
+			buttons = 0
+		orders add (sim.Cmd forwardmove: (signed (wad.u8_at bytes at)) sidemove: (signed (wad.u8_at bytes (at + 1))) angleturn: ((wad.u8_at bytes (at + 2)) * 256) buttons: buttons)
+		at += 4
+	ret Demo skill: (wad.u8_at bytes 1) episode: (wad.u8_at bytes 2) gamemap: (wad.u8_at bytes 3) orders: orders:own

@@ -1,0 +1,5 @@
+project
+  name "gehenna"
+  version "0.1.0"
+  language "3.0"
+  entry "src/main.synd"

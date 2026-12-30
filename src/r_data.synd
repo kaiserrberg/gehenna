@@ -1,0 +1,125 @@
+// Wall textures, flats and colour maps read from the WAD. Ported from r_data.c,
+// Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+// Unlike the C code, every texture is put together once, column after column.
+use std/mem
+use src/wad
+
+struct:pub Texture
+	name(str):pub
+	width(int):pub
+	height(int):pub
+	widthmask(int):pub
+	// Where the first column begins in `texels`.
+	base(int):pub
+
+struct:pub Art
+	// The columns of all textures, `height` bytes each; `opaque` is 1 where a patch has drawn.
+	texels(buf<u8>):pub
+	opaque(buf<u8>):pub
+	textures(list<Texture>):pub
+	numbers(map<str, int>):pub
+	colormaps(buf<u8>):pub
+	// The lump before which no flat stands; a flat number counts from here.
+	firstflat(int):pub
+	flatcount(int):pub
+	skyflat(int):pub
+	// What a texture or a flat looks like at this moment: animations change these.
+	texture_now(list<int>):pub
+	flat_now(list<int>):pub
+
+// The number of a wall texture; 0 stands for "no texture", which the data writes as "-".
+fn:pub texture_number art(Art):ref wanted(str):ref -> int
+	if wanted.starts "-"
+		ret 0
+	key wanted.upper
+	ret art.numbers.(key) or 0
+
+fn:pub flat_number art(Art):ref wad_file(wad.Wad):ref wanted(str):ref -> int
+	lump wad.find wad_file wanted
+	if lump < 0
+		ret 0
+	ret lump - art.firstflat
+
+// Writes the posts of one column of a patch into the column that begins at `to`.
+fn put_column art(Art):mut bytes(buf<u8>):ref post_at(int) to(int) originy(int) height(int)
+	post post_at
+	loop
+		delta wad.u8_at bytes post
+		if delta == 255 or post >= bytes.len
+			break
+		length wad.u8_at bytes (post + 1)
+		for i in 0..(length - 1)
+			row originy + delta + i
+			if row >= 0 and row < height
+				color bytes.get (post + 3 + i) or 0
+				_ art.texels.write<u8> (to + row) color
+				_ art.opaque.write<u8> (to + row) 1
+		post += length + 4
+
+fn:safe add_texture art(Art):mut wad_file(wad.Wad):ref lump(buf<u8>):ref at(int) patches(list<int>):ref
+	label wad.name_at lump at
+	width wad.i16_at lump (at + 12)
+	height wad.i16_at lump (at + 14)
+	count wad.i16_at lump (at + 20)
+	if width < 1 or height < 1 or width > 4096 or height > 1024
+		fail Error "texture" "the texture {label} has a broken size {width}×{height}"
+	base art.texels.len
+	art.texels.resize (base + width * height) 0
+	art.opaque.resize (base + width * height) 0
+	for n in 0..(count - 1)
+		entry at + 22 + n * 10
+		originx wad.i16_at lump entry
+		originy wad.i16_at lump (entry + 2)
+		which wad.i16_at lump (entry + 4)
+		patch patches.(which) or -1
+		if patch < 0
+			fail Error "texture" "the texture {label} names a patch that is not in the WAD"
+		start wad.lump_start wad_file patch
+		patch_width wad.i16_at wad_file.bytes start
+		for x in (originx max 0)..((originx + patch_width) min width) - 1
+			column start + (wad.i32_at wad_file.bytes (start + 8 + (x - originx) * 4))
+			put_column art:mut wad_file.bytes column (base + x * height) originy height
+	mask 1
+	while mask * 2 <= width
+		mask *= 2
+	number art.textures.len
+	// The first texture of a name wins, as in the search of the C code.
+	if !(art.numbers has label)
+		art.numbers.(label clone) = number
+	art.textures add (Texture label:own width height (mask - 1) base)
+
+fn:safe add_textures art(Art):mut wad_file(wad.Wad):ref name_of_list(str):ref patches(list<int>):ref
+	number wad.find wad_file name_of_list
+	if number < 0
+		ret
+	lump wad.data wad_file number
+	count wad.i32_at lump 0
+	for i in 0..(count - 1)
+		at wad.i32_at lump (4 + i * 4)
+		if at < 0 or at + 22 > lump.len
+			fail Error "texture" "{name_of_list} has a broken directory"
+		add_texture:pass art:mut wad_file lump at patches
+
+fn:pub:safe load wad_file(wad.Wad):ref -> Art
+	pnames wad.data wad_file (wad.need:pass wad_file "PNAMES")
+	patches(list<int>) []
+	count wad.i32_at pnames 0
+	for i in 0..(count - 1)
+		patch_name wad.name_at pnames (4 + i * 8)
+		patches add (wad.find wad_file patch_name)
+	colormaps wad.data wad_file (wad.need:pass wad_file "COLORMAP")
+	if colormaps.len < 33 * 256
+		fail Error "colormap" "COLORMAP is too short"
+	first (wad.need:pass wad_file "F_START") + 1
+	last (wad.need:pass wad_file "F_END") - 1
+	art Art (buf<u8>) (buf<u8>) [] [] colormaps:own first (last - first + 1) 0 [] []
+	add_textures:pass art:mut wad_file "TEXTURE1" patches
+	add_textures:pass art:mut wad_file "TEXTURE2" patches
+	if art.textures.is_empty
+		fail Error "texture" "the WAD has no wall textures"
+	art.skyflat = flat_number art wad_file "F_SKY1"
+	for i in 0..(art.textures.len - 1)
+		art.texture_now add i
+	for i in 0..(art.flatcount - 1)
+		art.flat_now add i
+	ret art

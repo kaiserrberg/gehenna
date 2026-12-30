@@ -1,0 +1,486 @@
+// Moving through the map: what blocks, sliding along walls, shots, blasts and moving sectors.
+// Ported from p_map.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+//
+// A special line that was walked over or shot is put into `w.crossed`; the caller acts on it.
+use std/mem
+use std/math
+use src/fixed
+use src/level
+use src/info
+use src/sim
+use src/p_maputl
+use src/p_mobj
+use src/p_inter
+use src/p_sight
+
+STEP:const 1572864
+
+// What a move to a place would find: whether it can be made and the room there.
+struct:pub:copy Clip
+	ok(bool):pub false
+	floatok(bool):pub false
+	floorz(int):pub 0
+	ceilingz(int):pub 0
+	dropoffz(int):pub 0
+	ceilingline(int):pub -1
+
+struct:pub:copy Aim
+	slope(int):pub 0
+	target(mem.Id<sim.Mobj>):pub
+
+// Most of what is met is of no interest: that is seen in place, without a copy of either.
+fn clear_of w(sim.World):ref id(mem.Id<sim.Mobj>) other(mem.Id<sim.Mobj>) x(int) y(int) -> bool
+	if :it w.mobjs.get other
+		if !(sim.any_bit it.flags (info.MF_SOLID + info.MF_SPECIAL + info.MF_SHOOTABLE))
+			ret true
+		if :mo w.mobjs.get id
+			reach it.radius + mo.radius
+			ret (it.x - x).abs >= reach or (it.y - y).abs >= reach or other == id
+	ret false
+
+// The answer when the meeting changes nothing, as most do; none when something has to happen.
+fn plain_answer w(sim.World):ref id(mem.Id<sim.Mobj>) other(mem.Id<sim.Mobj>) flags(int) -> option<bool>
+	if :it w.mobjs.get other
+		if :mo w.mobjs.get id
+			isActive sim.any_bit mo.flags (info.MF_SKULLFLY + info.MF_MISSILE)
+			isTaken (sim.any_bit it.flags info.MF_SPECIAL) and (sim.any_bit flags info.MF_PICKUP)
+			if !isActive and !isTaken
+				ret some !(sim.any_bit it.flags info.MF_SOLID)
+	ret none
+
+// The object meets another one on the way to (x, y); false stops it.
+fn check_thing w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) other(mem.Id<sim.Mobj>) x(int) y(int) flags(int) -> bool
+	if clear_of w id other x y
+		ret true
+	if :answer plain_answer w id other flags
+		ret answer
+	it sim.body w other
+	if !(sim.any_bit it.flags (info.MF_SOLID + info.MF_SPECIAL + info.MF_SHOOTABLE))
+		ret true
+	mo sim.get w id
+	reach it.radius + mo.radius
+	if (it.x - x).abs >= reach or (it.y - y).abs >= reach or other == id
+		ret true
+	if sim.any_bit mo.flags info.MF_SKULLFLY
+		blow (((sim.random w:mut) % 8) + 1) * (info.kind mo.kind).damage
+		p_inter.damage w:mut acts other id id blow
+		mo = sim.get w id
+		mo.flags = sim.clear_bit mo.flags info.MF_SKULLFLY
+		mo.momx = 0
+		mo.momy = 0
+		mo.momz = 0
+		sim.save w:mut id mo
+		_ p_mobj.set_state w:mut acts id (info.kind mo.kind).spawnstate
+		ret false
+	if sim.any_bit mo.flags info.MF_MISSILE
+		// Over or under it.
+		if mo.z > it.z + it.height or mo.z + mo.height < it.z
+			ret true
+		if sim.alive w mo.target
+			owner sim.body w mo.target
+			nobles (owner.kind == info.MT_KNIGHT and it.kind == info.MT_BRUISER) or (owner.kind == info.MT_BRUISER and it.kind == info.MT_KNIGHT)
+			// A shot does not hurt the kind that made it.
+			if owner.kind == it.kind or nobles
+				if other == mo.target
+					ret true
+				if it.kind != info.MT_PLAYER
+					ret false
+		if !(sim.any_bit it.flags info.MF_SHOOTABLE)
+			ret !(sim.any_bit it.flags info.MF_SOLID)
+		hurt (((sim.random w:mut) % 8) + 1) * (info.kind mo.kind).damage
+		p_inter.damage w:mut acts other id mo.target hurt
+		ret false
+	if sim.any_bit it.flags info.MF_SPECIAL
+		solid sim.any_bit it.flags info.MF_SOLID
+		if sim.any_bit flags info.MF_PICKUP
+			p_inter.touch w:mut other id
+		ret !solid
+	ret !(sim.any_bit it.flags info.MF_SOLID)
+
+// A line the box of the object would cut: it blocks, or narrows the room.
+fn check_line w(sim.World):ref id(mem.Id<sim.Mobj>) number(int) box(level.Box) clip(Clip):mut hits(list<int>):mut -> bool
+	// Most lines of a block are nowhere near the box: that is seen before the line is copied.
+	if :near w.map.lines.(number)
+		if box.right <= near.bbox.left or box.left >= near.bbox.right or box.top <= near.bbox.bottom or box.bottom >= near.bbox.top
+			ret true
+	line w.map.lines.(number) or ret true
+	if (p_maputl.box_on_line_side box.top box.bottom box.left box.right line) != -1
+		ret true
+	if line.backsector < 0
+		ret false
+	mo sim.body w id
+	if !(sim.any_bit mo.flags info.MF_MISSILE)
+		if sim.any_bit line.flags level.ML_BLOCKING
+			ret false
+		if !mo.isplayer and (sim.any_bit line.flags level.ML_BLOCKMONSTERS)
+			ret false
+	gap p_maputl.opening w line
+	if gap.top < clip.ceilingz
+		clip.ceilingz = gap.top
+		clip.ceilingline = number
+	if gap.bottom > clip.floorz
+		clip.floorz = gap.bottom
+	if gap.lowfloor < clip.dropoffz
+		clip.dropoffz = gap.lowfloor
+	if line.special != 0
+		hits add number
+	ret true
+
+fn box_around x(int) y(int) radius(int) -> level.Box
+	ret level.Box (y + radius) (y - radius) (x - radius) (x + radius)
+
+// The block of the blockmap a coordinate falls in.
+fn block at(int) origin(int) -> int
+	ret (at - origin).shift_right p_maputl.BLOCKSHIFT
+
+fn:pub check_position w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) x(int) y(int) hits(list<int>):mut -> Clip
+	mo sim.body w id
+	box box_around x y mo.radius
+	sector sim.sector_at w x y
+	floor sim.floor_of w sector
+	clip Clip floorz: floor dropoffz: floor ceilingz: (sim.ceiling_of w sector)
+	w.validcount += 1
+	w.seenfloor = floor
+	if sim.any_bit mo.flags info.MF_NOCLIP
+		clip.ok = true
+		ret clip
+	orgx w.map.blockorgx
+	orgy w.map.blockorgy
+	// An object reaches up to MAXRADIUS out of the block of its middle.
+	for bx in (block (box.left - sim.MAXRADIUS) orgx)..(block (box.right + sim.MAXRADIUS) orgx)
+		for by in (block (box.bottom - sim.MAXRADIUS) orgy)..(block (box.top + sim.MAXRADIUS) orgy)
+			for other in (p_maputl.block_things w bx by)
+				if !(check_thing w:mut acts id other x y mo.flags)
+					clip.floorz = w.seenfloor
+					ret clip
+	for bx in (block box.left orgx)..(block box.right orgx)
+		for by in (block box.bottom orgy)..(block box.top orgy)
+			for number in (p_maputl.block_lines w:mut bx by)
+				if !(check_line w id number box clip:mut hits:mut)
+					w.seenfloor = clip.floorz
+					ret clip
+	w.seenfloor = clip.floorz
+	clip.ok = true
+	ret clip
+
+// Moves the object if there is room and no step is too high.
+fn:pub try_move w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) x(int) y(int) -> Clip
+	hits(list<int>) []
+	ret try_move_noting w:mut acts id x y hits:mut
+
+// The same, and `hits` gets the special lines the box touched, also of a move that failed.
+fn:pub try_move_noting w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) x(int) y(int) hits(list<int>):mut -> Clip
+	w.floatok = false
+	clip check_position w:mut acts id x y hits:mut
+	if !clip.ok
+		clip.floatok = w.floatok
+		ret clip
+	mo sim.body w id
+	if !(sim.any_bit mo.flags info.MF_NOCLIP)
+		if clip.ceilingz - clip.floorz < mo.height
+			clip.ok = false
+			ret clip
+		clip.floatok = true
+		w.floatok = true
+		leaping sim.any_bit mo.flags info.MF_TELEPORT
+		if !leaping and (clip.ceilingz - mo.z < mo.height or clip.floorz - mo.z > STEP)
+			clip.ok = false
+			ret clip
+		if !(sim.any_bit mo.flags (info.MF_DROPOFF + info.MF_FLOAT)) and clip.floorz - clip.dropoffz > STEP
+			clip.ok = false
+			ret clip
+	p_maputl.unset_position w:mut id
+	old_x mo.x
+	old_y mo.y
+	if :slot w.mobjs:mut.get_mut id
+		slot.floorz = clip.floorz
+		slot.ceilingz = clip.ceilingz
+		slot.x = x
+		slot.y = y
+	p_maputl.set_position w:mut id
+	if !(sim.any_bit mo.flags (info.MF_TELEPORT + info.MF_NOCLIP))
+		for i in 1..hits.len
+			number hits.(hits.len - i) or next
+			line sim.line w number
+			side p_maputl.point_on_line_side x y line
+			before p_maputl.point_on_line_side old_x old_y line
+			if side != before
+				w.crossed add (sim.Crossed number before false id)
+	ret clip
+
+// The floor or ceiling moved: the object follows. False when it no longer fits.
+fn:pub height_clip w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) -> bool
+	before sim.get w id
+	on_floor before.z == before.floorz
+	hits(list<int>) []
+	clip check_position w:mut acts id before.x before.y hits:mut
+	mo sim.get w id
+	mo.floorz = clip.floorz
+	mo.ceilingz = clip.ceilingz
+	if on_floor
+		mo.z = mo.floorz
+	elif mo.z + mo.height > mo.ceilingz
+		mo.z = mo.ceilingz - mo.height
+	sim.save w:mut id mo
+	ret mo.ceilingz - mo.floorz >= mo.height
+
+// What is left of a move once it is turned along the wall it ran into.
+fn:pub along w(sim.World):ref id(mem.Id<sim.Mobj>) number(int) x(int) y(int) -> tuple<int, int>
+	line sim.line w number
+	if line.slopetype == level.ST_HORIZONTAL
+		ret (x, 0)
+	if line.slopetype == level.ST_VERTICAL
+		ret (0, y)
+	mo sim.body w id
+	side p_maputl.point_on_line_side mo.x mo.y line
+	wall fixed.point_angle line.dx line.dy
+	if side == 1
+		wall = fixed.turn (wall + fixed.ANG180)
+	heading fixed.point_angle x y
+	between fixed.turn (heading - wall)
+	if between > fixed.ANG180
+		between = fixed.turn (between + fixed.ANG180)
+	wall_fine wall.shift_right fixed.ANGLETOFINESHIFT
+	between_fine between.shift_right fixed.ANGLETOFINESHIFT
+	length p_maputl.approx_distance x y
+	kept fixed.mul length (fixed.cosine between_fine)
+	ret (fixed.mul kept (fixed.cosine wall_fine), fixed.mul kept (fixed.sine wall_fine))
+
+// The nearest wall a corner of the object meets on its way.
+fn:pub wall_ahead w(sim.World):mut id(mem.Id<sim.Mobj>) x(int) y(int) best(int):mut line_number(int):mut
+	mo sim.get w id
+	found, _ p_maputl.path w:mut x y (x + mo.momx) (y + mo.momy) p_maputl.PT_ADDLINES
+	for hit in found
+		line sim.line w hit.line
+		if (math.bit_and line.flags level.ML_TWOSIDED) == 0
+			if (p_maputl.point_on_line_side mo.x mo.y line) != 0
+				next
+		else
+			gap p_maputl.opening w line
+			if gap.range >= mo.height and gap.top - mo.z >= mo.height and gap.bottom - mo.z <= STEP
+				next
+		if hit.frac < best
+			best = hit.frac
+			line_number = hit.line
+		break
+
+// Puts an object somewhere at once; what stands there is crushed by a player, else it cannot.
+fn:pub teleport_move w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) x(int) y(int) -> bool
+	mo sim.get w id
+	box box_around x y mo.radius
+	sector sim.sector_at w x y
+	floor sim.floor_of w sector
+	ceiling sim.ceiling_of w sector
+	w.validcount += 1
+	// Counted even when something is in the way: the lines still to be acted on are dropped.
+	w.warps += 1
+	orgx w.map.blockorgx
+	orgy w.map.blockorgy
+	for bx in (block (box.left - sim.MAXRADIUS) orgx)..(block (box.right + sim.MAXRADIUS) orgx)
+		for by in (block (box.bottom - sim.MAXRADIUS) orgy)..(block (box.top + sim.MAXRADIUS) orgy)
+			for other in (p_maputl.block_things w bx by)
+				it sim.body w other
+				reach it.radius + mo.radius
+				if !(sim.any_bit it.flags info.MF_SHOOTABLE) or other == id
+					next
+				if (it.x - x).abs >= reach or (it.y - y).abs >= reach
+					next
+				// Monsters crush what stands there only on the thirtieth map.
+				if !mo.isplayer and w.gamemap != 30
+					ret false
+				p_inter.damage w:mut acts other id id 10000
+	p_maputl.unset_position w:mut id
+	mo = sim.get w id
+	mo.floorz = floor
+	mo.ceilingz = ceiling
+	mo.x = x
+	mo.y = y
+	sim.save w:mut id mo
+	p_maputl.set_position w:mut id
+	ret true
+
+// The end of a shot of `distance` from the object in the direction `angle`.
+fn reach_of mo(sim.Mobj) angle(int) distance(int) -> tuple<int, int>
+	fine angle.shift_right fixed.ANGLETOFINESHIFT
+	units distance.shift_right 16
+	ret (mo.x + units * (fixed.cosine fine), mo.y + units * (fixed.sine fine))
+
+// The height a shot leaves the object from.
+fn muzzle mo(sim.Mobj) -> int
+	ret mo.z + (mo.height.shift_right 1) + 8 * fixed.FRACUNIT
+
+// Who is ahead to be aimed at, and the slope that points at it.
+fn:pub aim w(sim.World):mut id(mem.Id<sim.Mobj>) angle(int) distance(int) -> Aim
+	w.attackrange = distance
+	mo sim.get w id
+	to_x, to_y reach_of mo angle distance
+	eye muzzle mo
+	top 40960
+	bottom -40960
+	found, _ p_maputl.path w:mut mo.x mo.y to_x to_y (p_maputl.PT_ADDLINES + p_maputl.PT_ADDTHINGS)
+	for hit in found
+		if hit.isline
+			line sim.line w hit.line
+			if (math.bit_and line.flags level.ML_TWOSIDED) == 0 or line.backsector < 0
+				break
+			gap p_maputl.opening w line
+			if gap.bottom >= gap.top
+				break
+			away fixed.mul distance hit.frac
+			if (sim.floor_of w line.frontsector) != (sim.floor_of w line.backsector)
+				bottom = bottom max (fixed.div (gap.bottom - eye) away)
+			if (sim.ceiling_of w line.frontsector) != (sim.ceiling_of w line.backsector)
+				top = top min (fixed.div (gap.top - eye) away)
+			if top <= bottom
+				break
+			next
+		if hit.mobj == id
+			next
+		it sim.body w hit.mobj
+		if !(sim.any_bit it.flags info.MF_SHOOTABLE)
+			next
+		far fixed.mul distance hit.frac
+		high fixed.div (it.z + it.height - eye) far
+		low fixed.div (it.z - eye) far
+		if high < bottom or low > top
+			next
+		ret Aim (((high min top) + (low max bottom)) / 2) hit.mobj
+	ret Aim
+
+fn sky_above w(sim.World):ref sector(int) -> bool
+	found w.map.sectors.(sector) or ret false
+	ret found.ceilingpic == w.skyflat
+
+// A bullet or a punch: the first thing on the way takes it, or the wall does.
+fn:pub shoot w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) id(mem.Id<sim.Mobj>) angle(int) distance(int) slope(int) power(int)
+	w.attackrange = distance
+	mo sim.get w id
+	to_x, to_y reach_of mo angle distance
+	eye muzzle mo
+	found, way p_maputl.path w:mut mo.x mo.y to_x to_y (p_maputl.PT_ADDLINES + p_maputl.PT_ADDTHINGS)
+	for hit in found
+		if hit.isline
+			line sim.line w hit.line
+			if line.special != 0
+				w.crossed add (sim.Crossed hit.line 0 true id)
+			if (math.bit_and line.flags level.ML_TWOSIDED) != 0 and line.backsector >= 0
+				gap p_maputl.opening w line
+				away fixed.mul distance hit.frac
+				stopped false
+				if (sim.floor_of w line.frontsector) != (sim.floor_of w line.backsector)
+					stopped = (fixed.div (gap.bottom - eye) away) > slope
+				if (sim.ceiling_of w line.frontsector) != (sim.ceiling_of w line.backsector)
+					stopped = stopped or (fixed.div (gap.top - eye) away) < slope
+				if !stopped
+					next
+			// A little before the wall.
+			part hit.frac - (fixed.div (4 * fixed.FRACUNIT) distance)
+			z eye + (fixed.mul slope (fixed.mul part distance))
+			// The sky is not a wall.
+			if sky_above w line.frontsector
+				if z > (sim.ceiling_of w line.frontsector)
+					ret
+				if line.backsector >= 0 and (sky_above w line.backsector)
+					ret
+			p_mobj.spawn_puff w:mut acts (way.x + (fixed.mul way.dx part)) (way.y + (fixed.mul way.dy part)) z
+			ret
+		if hit.mobj == id
+			next
+		it sim.body w hit.mobj
+		if !(sim.any_bit it.flags info.MF_SHOOTABLE)
+			next
+		far fixed.mul distance hit.frac
+		if (fixed.div (it.z + it.height - eye) far) < slope or (fixed.div (it.z - eye) far) > slope
+			next
+		short hit.frac - (fixed.div (10 * fixed.FRACUNIT) distance)
+		x way.x + (fixed.mul way.dx short)
+		y way.y + (fixed.mul way.dy short)
+		z eye + (fixed.mul slope (fixed.mul short distance))
+		if sim.any_bit it.flags info.MF_NOBLOOD
+			p_mobj.spawn_puff w:mut acts x y z
+		else
+			p_mobj.spawn_blood w:mut acts x y z power
+		if power != 0
+			p_inter.damage w:mut acts hit.mobj id id power
+		ret
+
+// The special line in front of the player within arm's reach, -1 when there is none.
+fn:pub use_target w(sim.World):mut -> tuple<int, int>
+	hands w.player.mo
+	mo sim.get w hands
+	to_x, to_y reach_of mo mo.angle sim.USERANGE
+	found, _ p_maputl.path w:mut mo.x mo.y to_x to_y p_maputl.PT_ADDLINES
+	for hit in found
+		line sim.line w hit.line
+		if line.special == 0
+			gap p_maputl.opening w line
+			if gap.range <= 0
+				sim.sound w:mut info.SFX_NOWAY hands
+				break
+			next
+		side 1 if (p_maputl.point_on_line_side mo.x mo.y line) == 1 else 0
+		ret (hit.line, side)
+	ret (-1, 0)
+
+// A blast around `spot`: the harm falls off with the distance.
+fn:pub radius_attack w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) spot(mem.Id<sim.Mobj>) source(mem.Id<sim.Mobj>) power(int)
+	middle sim.body w spot
+	far power * fixed.FRACUNIT
+	orgx w.map.blockorgx
+	orgy w.map.blockorgy
+	for by in (block (middle.y - far) orgy)..(block (middle.y + far) orgy)
+		for bx in (block (middle.x - far) orgx)..(block (middle.x + far) orgx)
+			for other in (p_maputl.block_things w bx by)
+				it sim.body w other
+				if !(sim.any_bit it.flags info.MF_SHOOTABLE)
+					next
+				// The two bosses shrug off blasts.
+				if it.kind == info.MT_CYBORG or it.kind == info.MT_SPIDER
+					next
+				wide (it.x - middle.x).abs
+				deep (it.y - middle.y).abs
+				away ((wide max deep) - it.radius).shift_right 16
+				near away max 0
+				if near >= power
+					next
+				if p_sight.check_sight w:mut other spot
+					p_inter.damage w:mut acts other spot source (power - near)
+
+// A floor or ceiling moved: everything in the blocks of the sector follows. True when something is squeezed.
+fn:pub change_sector w(sim.World):mut acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) sector(int) crush(bool) -> bool
+	found w.map.sectors.(sector) or ret false
+	area found.blockbox clone
+	squeezed false
+	for x in area.left..area.right
+		for y in area.bottom..area.top
+			for id in (p_maputl.block_things w x y)
+				if !(sim.alive w id) or (height_clip w:mut acts id)
+					next
+				mo sim.get w id
+				if mo.health <= 0
+					_ p_mobj.set_state w:mut acts id info.S_GIBS
+					if sim.alive w id
+						mo = sim.get w id
+						mo.flags = sim.clear_bit mo.flags info.MF_SOLID
+						mo.height = 0
+						mo.radius = 0
+						sim.save w:mut id mo
+					next
+				if sim.any_bit mo.flags info.MF_DROPPED
+					p_mobj.remove w:mut id
+					next
+				if !(sim.any_bit mo.flags info.MF_SHOOTABLE)
+					next
+				squeezed = true
+				if crush and (math.bit_and w.leveltime 3) == 0
+					p_inter.damage w:mut acts id (mem.Id<sim.Mobj>) (mem.Id<sim.Mobj>) 10
+					// Read again: a body the blow has just killed is already lower.
+					it sim.body w id
+					splash p_mobj.spawn w:mut it.x it.y (it.z + it.height / 2) info.MT_BLOOD
+					drop_x (sim.spread w:mut) * 4096
+					drop_y (sim.spread w:mut) * 4096
+					red sim.get w splash
+					red.momx = drop_x
+					red.momy = drop_y
+					sim.save w:mut splash red
+	ret squeezed
