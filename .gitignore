@@ -1,4 +1,5 @@
 out/
+saves/
 # Not ours to publish with the port: the source it is made from and the game data.
 original/
 data/

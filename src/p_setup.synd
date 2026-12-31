@@ -116,7 +116,7 @@ fn empty_lists count(int) -> list<list<mem.Id<sim.Mobj>>>
 	ret lists
 
 // `map` comes freshly loaded: playing changes it.
-fn:pub:safe build map(level.Level):own art(r_data.Art):ref player(sim.Player):own acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) skill(int) episode(int) gamemap(int) commercial(bool) -> sim.World
+fn:pub:safe build map(level.Level):own art(r_data.Art):ref player(sim.Player):own acts(func<mut sim.World, mem.Id<sim.Mobj>, int, int, unit>) skill(int) episode(int) gamemap(int) commercial(bool) rnd(int) 0 -> sim.World
 	fresh player:mut
 	sectors map.sectors.len
 	lines map.lines.len
@@ -129,6 +129,8 @@ fn:pub:safe build map(level.Level):own art(r_data.Art):ref player(sim.Player):ow
 	skyflat art.skyflat
 	switches p_spec.switch_textures art
 	w sim.World map: map player: player mobjs: mem.Pool<sim.Mobj> movers: mem.Pool<sim.Mover> thinkers: [] sectorthings: (empty_lists sectors) blockthings: (empty_lists blocks) specialdata: busy soundtargets: heard linemarks: ([0] repeat lines) sectormarks: ([0] repeat sectors) buttons: [] sounds: [] crossed: [] warps: 0 floatok: false seenfloor: 0 remains: [] attackrange: 0 switches: switches textureheights: (texture_heights art) braintargets: [] skyflat: skyflat skill: skill episode: episode gamemap: gamemap commercial: commercial
+	// The row of random numbers goes on from the level before, for the things spawned too.
+	w.rnd = rnd
 	for spot in spots
 		// A monster of the numbered maps elsewhere ends the list of things, as in the original.
 		if !commercial and (later_games spot.kind)

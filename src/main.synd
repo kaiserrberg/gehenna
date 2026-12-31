@@ -8,6 +8,7 @@
 // `synd run -- shot 9000 demo DEMO1 data/game.wad` plays a recorded game of the WAD first.
 use std/gpu
 use std/image
+use std/fs
 use src/fixed
 use src/info
 use src/sim
@@ -29,6 +30,7 @@ use src/g_font
 use src/g_anim
 use src/g_soak
 use src/g_demo
+use src/g_game
 use src/g_bar
 use std/time
 use src/g_dump
@@ -41,67 +43,6 @@ fn:safe open_data path(str):ref -> wad.Wad
 		ret wad.parse:pass testmap.build
 	ret wad.open:pass path
 
-fn digit name(str):ref at(int) -> int
-	letters name.to_buf
-	ret (letters.get at or 48).to_int - 48
-
-// A map is named ExMy or MAPxx; the number says which bosses end it.
-fn:safe start wad_file(wad.Wad):ref art(r_data.Art):ref map_name(str):ref player(sim.Player):own skill(int) -> sim.World
-	map level.load:pass wad_file art map_name
-	commercial map_name.starts "MAP"
-	episode 1
-	number (digit map_name 3) * 10 + (digit map_name 4)
-	if !commercial
-		episode = digit map_name 1
-		number = digit map_name 3
-	w p_setup.build:pass map:own art player:own p_tick.act skill episode number commercial
-	w.skyflat = art.skyflat
-	ret w
-
-// Where the way out leads; the secret way goes to a map of its own.
-fn next_map name(str):ref isSecret(bool) -> str
-	if name.starts "MAP"
-		number (digit name 3) * 10 + (digit name 4)
-		if isSecret and number == 15
-			number = 31
-		elif isSecret and number == 31
-			number = 32
-		elif number == 31 or number == 32
-			number = 16
-		else
-			number += 1
-		if number < 10
-			ret "MAP0{number}"
-		ret "MAP{number}"
-	episode digit name 1
-	number digit name 3
-	if isSecret
-		number = 9
-	elif number == 8
-		// The last map of an episode: the next episode follows, the first after the last.
-		episode = episode % 4 + 1
-		number = 1
-	elif number == 9
-		match episode
-			1 -> number = 4
-			2 -> number = 6
-			3 -> number = 7
-			_ -> number = 3
-	else
-		number += 1
-	ret "E{episode}M{number}"
-
-// The sky behind the open ceilings: one for each episode, three along the numbered maps.
-fn sky_of name(str):ref -> str
-	if name.starts "MAP"
-		number (digit name 3) * 10 + (digit name 4)
-		if number < 12
-			ret "SKY1"
-		if number < 21
-			ret "SKY2"
-		ret "SKY3"
-	ret "SKY{digit name 1}"
-
 // What stands over the view: the status bar of the data, or else a plain line of numbers.
 fn overlay screen(video.Screen):mut bar(g_bar.Bar):ref game(wad.Wad):ref font(g_font.Font):ref inks(g_font.Inks) w(sim.World):ref
 	if bar.back < 0
@@ -111,13 +52,6 @@ fn overlay screen(video.Screen):mut bar(g_bar.Bar):ref game(wad.Wad):ref font(g_
 	if w.player.messagetics > 0
 		g_bar.message bar screen:mut game.bytes w.player.message
 	g_hud.death screen:mut font inks w
-
-fn map_named isCommercial(bool) episode(int) number(int) -> str
-	if !isCommercial
-		ret "E{episode}M{number}"
-	if number < 10
-		ret "MAP0{number}"
-	ret "MAP{number}"
 
 fn held first(str) second(str) -> bool
 	ret gpu.key_down first or gpu.key_down second
@@ -152,10 +86,20 @@ fn wish mouse_turn(int) -> sim.Cmd
 			break
 	ret cmd
 
-fn items isStarted(bool) skill(int) -> list<str>
+// The pages of the menu.
+FIRST_PAGE:const 0
+SAVE_PAGE:const 1
+LOAD_PAGE:const 2
+
+fn items page(int) isStarted(bool) skill(int) -> list<str>
+	if page != FIRST_PAGE
+		slots(list<str>) []
+		for slot in 1..g_game.SLOTS
+			slots add (g_game.label slot)
+		ret slots
 	grade (["EASIEST", "EASY", "MEDIUM", "HARD", "NIGHTMARE"]).(skill) or ""
 	resume "CONTINUE" if isStarted else "PLAY"
-	ret [resume, "NEW GAME", "SKILL {grade}", "QUIT"]
+	ret [resume, "NEW GAME", "SAVE GAME", "LOAD GAME", "SKILL {grade}", "QUIT"]
 
 main
 	begun time.start
@@ -220,15 +164,15 @@ main
 				print "no demo: {err}"
 				exit 1
 		skill = demo.skill
-		current = map_named ((wad.find game "MAP01") >= 0) demo.episode demo.gamemap
+		current = g_game.map_named ((wad.find game "MAP01") >= 0) demo.episode demo.gamemap
 		orders = demo.orders clone
-	w start:safe game art current (p_setup.new_player) skill
+	w g_game.level_of:safe game art current (p_setup.new_player) skill 0
 		on_fail err
 			print "no map: {err}"
 			exit 1
 	g_bar.start bar:mut w
 	// The test map has a sky of its own.
-	frame.view.skytexture = r_data.texture_number art ("SKY" if path.is_empty else (sky_of current))
+	frame.view.skytexture = r_data.texture_number art ("SKY" if path.is_empty else (g_game.sky_of current))
 	colors(buf<u8>) buf<u8>
 	colors.resize (320 * 200 * 4) 255
 	if isShot
@@ -240,7 +184,7 @@ main
 		died 0
 		for i in 1..tics
 			if w.player.state == sim.PST_REBORN
-				again start:safe game art current (p_setup.new_player) skill
+				again g_game.level_of:safe game art current (p_setup.new_player) skill 0
 					on_fail err
 						print "no map: {err}"
 						exit 1
@@ -307,7 +251,7 @@ main
 		g_view.draw frame:mut screen:mut w:mut art game defs
 		overlay screen:mut bar game font inks w
 		if "menu" in args
-			choices items true skill
+			choices items FIRST_PAGE true skill
 			g_hud.menu screen:mut font inks choices 0
 		print "health {w.player.health}, ammo {sim.at w.player.ammo sim.AM_CLIP}, kills {w.player.killcount}/{w.totalkills}, objects {w.thinkers.len}"
 		if :tint palettes.(g_hud.tint_of w)
@@ -327,83 +271,144 @@ main
 			print "no window: {err}"
 			exit 1
 	mouse i_input.Mouse
+	run g_game.begin:safe game art current skill
+		on_fail err
+			print "no map: {err}"
+			exit 1
 	isOpen true
 	isStarted false
 	// The unseen run begins a new game by itself, as Enter in the menu would.
 	wantsNew isSmoke
+	wantsSave 0
+	wantsLoad 0
+	page FIRST_PAGE
 	chosen 0
+	choices items page isStarted skill
 	on key_press "Escape"
-		if isStarted
+		if page != FIRST_PAGE
+			page = FIRST_PAGE
+			chosen = 0
+			choices = items page isStarted skill
+		elif isStarted
 			isOpen = !isOpen
 			chosen = 0
+			choices = items page isStarted skill
 	on key_press "Up"
 		if isOpen
-			chosen = (chosen + 3) % 4
+			chosen = (chosen + choices.len - 1) % choices.len
 	on key_press "Down"
 		if isOpen
-			chosen = (chosen + 1) % 4
+			chosen = (chosen + 1) % choices.len
 	on key_press "Enter"
 		if isOpen
-			// The first game begins with the skill chosen in the menu.
-			if chosen == 0 and isStarted
-				isOpen = false
-			elif chosen == 0 or chosen == 1
-				wantsNew = true
-			elif chosen == 2
-				skill = (skill + 1) % 5
+			if page == SAVE_PAGE
+				wantsSave = chosen + 1
+			elif page == LOAD_PAGE
+				wantsLoad = chosen + 1
 			else
-				break
+				// The first game begins with the skill chosen in the menu.
+				if chosen == 0 and isStarted
+					isOpen = false
+				elif chosen == 0 or chosen == 1
+					wantsNew = true
+				elif chosen == 2
+					// There is something to save while a level is being played.
+					if isStarted and run.phase == g_game.PLAYING and run.w.player.state == sim.PST_LIVE
+						page = SAVE_PAGE
+						chosen = 0
+						choices = items page isStarted skill
+				elif chosen == 3
+					page = LOAD_PAGE
+					chosen = 0
+					choices = items page isStarted skill
+				elif chosen == 4
+					skill = (skill + 1) % 5
+					choices = items page isStarted skill
+				else
+					break
 	// The picture changes only with a tic: it is drawn once and shown as often as the screen asks.
 	picture(option<gpu.Texture>) none
 	isStale true
 	// The world moves 35 times a second, as in the original.
 	fixed_step 35 dt
 		isStale = true
+		// Set when a level was entered, to set the face and the sky for it.
+		isEntered false
 		if wantsNew
-			fresh start:safe game art map_name (p_setup.new_player) skill
+			fresh g_game.begin:safe game art map_name skill
 				on_fail err
 					print "no map: {err}"
 					exit 1
-			w = fresh
-			g_bar.start bar:mut w
-			current = map_name clone
-			if !path.is_empty
-				frame.view.skytexture = r_data.texture_number art (sky_of current)
+			run = fresh
 			wantsNew = false
+			isEntered = true
 			isOpen = false
 			isStarted = true
+			page = FIRST_PAGE
+		if wantsLoad > 0
+			isLoaded true
+			restored g_game.load:safe game art (g_game.slot_path wantsLoad)
+				on_fail why
+					print "cannot load: {why}"
+					isLoaded = false
+					recover (g_game.begin:safe game art map_name skill or (run clone))
+			if isLoaded
+				run = restored clone
+				skill = run.skill
+				isEntered = true
+				isOpen = false
+				isStarted = true
+				page = FIRST_PAGE
+			elif fs.exists:safe (g_game.slot_path wantsLoad) or false
+				// An empty slot says so already; this one is of another version or damaged.
+				choices.set_at:safe (wantsLoad - 1) "{wantsLoad}  CANNOT LOAD"
+					on_fail _
+						print "no such slot"
+			wantsLoad = 0
+		if wantsSave > 0
+			note "game saved"
+			g_game.save:safe run (g_game.slot_path wantsSave)
+				on_fail err
+					print "cannot save: {err}"
+					note = "cannot save"
+			run.w.player.message = note:own
+			run.w.player.messagetics = 4 * 35
+			wantsSave = 0
+			isOpen = false
+			page = FIRST_PAGE
 		if isOpen
 			i_input.release mouse:mut
-		else
-			w.player.cmd = wish (0 if isSmoke else (i_input.turn mouse:mut))
+		elif run.phase == g_game.PLAYING
+			cmd wish (0 if isSmoke else (i_input.turn mouse:mut))
 			if isSmoke
-				w.player.cmd.buttons = sim.BT_ATTACK
-			p_tick.tick w:mut
-			g_bar.tick bar:mut w
-			g_anim.step art:mut anims (w.leveltime - 1)
-			s_sound.play bank w:mut loud
-			if w.player.state == sim.PST_REBORN
-				again start:safe game art current (p_setup.new_player) skill
-					on_fail err
-						print "no map: {err}"
-						exit 1
-				again.rnd = w.rnd
-				w = again
-				g_bar.start bar:mut w
-			elif w.exit != 0
-				wanted next_map current (w.exit == 2)
-				if (wad.find game wanted) >= 0
-					current = wanted
-					if !path.is_empty
-						frame.view.skytexture = r_data.texture_number art (sky_of current)
-				kept w.player clone
-				onward start:safe game art current kept:own skill
-					on_fail err
-						print "no map: {err}"
-						exit 1
-				onward.rnd = w.rnd
-				w = onward
-				g_bar.start bar:mut w
+				cmd.buttons = sim.BT_ATTACK
+			g_game.play run:mut cmd
+			g_bar.tick bar:mut run.w
+			g_anim.step art:mut anims (run.w.leveltime - 1)
+			s_sound.play bank run.w:mut loud
+			isMoved g_game.move_on:safe run:mut game art
+				on_fail err
+					print "no map: {err}"
+					exit 1
+			isEntered = isEntered or isMoved
+		else
+			isMoved g_game.look_on:safe run:mut game art (wish 0)
+				on_fail err
+					print "no map: {err}"
+					exit 1
+			isEntered = isEntered or isMoved
+			for sfx in (g_game.heard run)
+				s_sound.ping bank sfx loud
+			if run.isOver
+				run.isOver = false
+				isStarted = false
+				isOpen = true
+				chosen = 0
+				choices = items page isStarted skill
+		if isEntered
+			g_bar.start bar:mut run.w
+			if !path.is_empty
+				frame.view.skytexture = r_data.texture_number art (g_game.sky_of run.current)
 	frame _dt
 		if :held picture
 			if held.is_lost
@@ -413,34 +418,20 @@ main
 			title wad.find game "TITLEPIC"
 			if !isStarted and title >= 0
 				video.draw_patch screen:mut game.bytes (wad.lump_start game title) 0 0
+			elif run.phase != g_game.PLAYING
+				g_game.show run screen:mut game
 			else
-				g_view.draw frame:mut screen:mut w:mut art game defs
-				overlay screen:mut bar game font inks w
+				g_view.draw frame:mut screen:mut run.w:mut art game defs
+				overlay screen:mut bar game font inks run.w
 			if isOpen
-				choices items isStarted skill
 				g_hud.menu screen:mut font inks choices chosen
-			tint 0 if isOpen else (g_hud.tint_of w)
+			tint 0 if isOpen or run.phase != g_game.PLAYING else (g_hud.tint_of run.w)
 			if :shade palettes.(tint)
 				picture = i_video.upload screen.pixels shade colors:mut
 		if :held picture
 			i_video.stretch held (vec2 960.0 600.0)
 		gpu.present win
-		if isSmoke and w.leveltime >= 70
-			print "window loop: {w.leveltime} tics, health {w.player.health}, ammo {sim.at w.player.ammo sim.AM_CLIP}"
+		if isSmoke and run.w.leveltime >= 70
+			print "window loop: {run.w.leveltime} tics, health {run.w.player.health}, ammo {sim.at run.w.player.ammo sim.AM_CLIP}"
 			break
 	i_input.release mouse:mut
-
-test "maps follow one another, the secret ones aside"
-	assert (next_map "MAP01" false) == "MAP02"
-	assert (next_map "MAP09" false) == "MAP10"
-	assert (next_map "MAP15" true) == "MAP31"
-	assert (next_map "MAP31" false) == "MAP16"
-	assert (next_map "E1M1" false) == "E1M2"
-	assert (next_map "E1M3" true) == "E1M9"
-	assert (next_map "E1M9" false) == "E1M4"
-	assert (next_map "E1M8" false) == "E2M1"
-	assert (next_map "E4M8" false) == "E1M1"
-	assert (sky_of "E3M2") == "SKY3"
-	assert (sky_of "MAP11") == "SKY1"
-	assert (sky_of "MAP12") == "SKY2"
-	assert (sky_of "MAP30") == "SKY3"

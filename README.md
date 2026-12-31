@@ -6,8 +6,8 @@ A port to [Syndrom](https://syndrom.aperturesyndicate.com) of the engine that id
 
 The engine plays the maps of Freedoom. The play code is checked against the original C code: both get the same orders, and the player, the random numbers and every object are compared after each tic. The recorded games inside the data and random games on all 68 maps come out identical.
 
-- Works: the software renderer with the status bar, walking and shooting, monsters, weapons, items and damage, doors, lifts, moving floors and ceilings, stairs, teleports, lights, switches, exits to the next map, a small menu of its own, sounds.
-- Not here yet: intermission and finale screens, the automap, saved games, music, network play, sound from the left or right.
+- Works: the software renderer with the status bar, walking and shooting, monsters, weapons, items and damage, doors, lifts, moving floors and ceilings, stairs, teleports, lights, switches, exits to the next map, the count between levels and the story screens between episodes, saved games, a small menu of its own, sounds.
+- Not here yet: the automap, music, network play, sound from the left or right, the cast of characters after the thirtieth map.
 - Only checked by program, not by a person: the mouse in a live window and the sounds by ear.
 
 ## Running it
@@ -24,7 +24,9 @@ synd run --release -- data/freedoom-0.13.0/freedoom1.wad E1M1   a map of a WAD
 synd run                                                        a small test map drawn in code
 ```
 
-Keys: `W` `S` `A` `D` move, the arrows turn, `Shift` runs, `Ctrl` or the left button fires, `Space` or `E` opens, `1`–`7` choose a weapon, `Esc` opens the menu. The mouse turns.
+Keys: `W` `S` `A` `D` move, the arrows turn, `Shift` runs, `Ctrl` or the left button fires, `Space` or `E` opens, `1`–`7` choose a weapon, `Esc` opens the menu. The mouse turns. Fire or open hurries the screens between levels.
+
+Saved games: six slots in the menu, kept in `saves/`. A saved game holds the orders given since the level began, and loading plays them again, so it takes a moment on a long level, and a version of the port whose rules differ refuses it.
 
 ## Checking it
 

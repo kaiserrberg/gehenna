@@ -1,0 +1,333 @@
+// A game as it is played: its level, the screens between levels and saved games.
+// The order of things follows g_game.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+use std/fs
+use std/io
+use src/level
+use src/sim
+use src/wad
+use src/video
+use src/r_data
+use src/p_setup
+use src/p_tick
+use src/g_save
+use src/g_wi
+use src/g_finale
+use src/g_dump
+use src/testmap
+
+PLAYING:const:pub 0
+TALLYING:const:pub 1
+TELLING:const:pub 2
+SLOTS:const:pub 6
+
+struct:pub Game
+	w(sim.World):pub
+	current(str):pub
+	skill(int):pub
+	// The level being played, as it will be written into a saved game.
+	record(g_save.Record):pub
+	tally(g_wi.Intermission):pub
+	story(g_finale.Finale):pub
+	// The level the screens lead to.
+	coming(str):pub
+	phase(int):pub 0
+	didsecret(bool):pub false
+	// The last story is told and there is no level after it.
+	isOver(bool):pub false
+
+fn digit name(str):ref at(int) -> int
+	letters name.to_buf
+	ret (letters.get at or 48).to_int - 48
+
+fn number_of name(str):ref -> int
+	if name.starts "MAP"
+		ret (digit name 3) * 10 + (digit name 4)
+	ret digit name 3
+
+// A map is named ExMy or MAPxx; the number says which bosses end it.
+fn:pub:safe level_of wad_file(wad.Wad):ref art(r_data.Art):ref map_name(str):ref player(sim.Player):own skill(int) rnd(int) -> sim.World
+	map level.load:pass wad_file art map_name
+	commercial map_name.starts "MAP"
+	episode 1
+	if !commercial
+		episode = digit map_name 1
+	w p_setup.build:pass map:own art player:own p_tick.act skill episode (number_of map_name) commercial rnd
+	w.skyflat = art.skyflat
+	ret w
+
+// Where the way out leads; the secret way goes to a map of its own.
+fn:pub next_map name(str):ref isSecret(bool) -> str
+	if name.starts "MAP"
+		number (digit name 3) * 10 + (digit name 4)
+		if isSecret and number == 15
+			number = 31
+		elif isSecret and number == 31
+			number = 32
+		elif number == 31 or number == 32
+			number = 16
+		else
+			number += 1
+		if number < 10
+			ret "MAP0{number}"
+		ret "MAP{number}"
+	episode digit name 1
+	number digit name 3
+	if isSecret
+		number = 9
+	elif number == 8
+		// The last map of an episode: the next episode follows, the first after the last.
+		episode = episode % 4 + 1
+		number = 1
+	elif number == 9
+		match episode
+			1 -> number = 4
+			2 -> number = 6
+			3 -> number = 7
+			_ -> number = 3
+	else
+		number += 1
+	ret "E{episode}M{number}"
+
+// The sky behind the open ceilings: one for each episode, three along the numbered maps.
+fn:pub sky_of name(str):ref -> str
+	if name.starts "MAP"
+		number (digit name 3) * 10 + (digit name 4)
+		if number < 12
+			ret "SKY1"
+		if number < 21
+			ret "SKY2"
+		ret "SKY3"
+	ret "SKY{digit name 1}"
+
+fn:pub map_named isCommercial(bool) episode(int) number(int) -> str
+	if !isCommercial
+		ret "E{episode}M{number}"
+	if number < 10
+		ret "MAP0{number}"
+	ret "MAP{number}"
+
+fn record_of map_name(str):ref player(sim.Player):ref skill(int) rnd(int) didsecret(bool) -> g_save.Record
+	kept g_save.carried player
+	ret g_save.Record map: (map_name clone) skill: skill rnd: rnd didsecret: didsecret player: kept:own orders: []
+
+fn blank_story -> g_finale.Finale
+	ret g_finale.Finale floor: "" words: "" sounds: []
+
+// A level is always built from what its record holds, so that a saved game starts alike.
+fn:safe opened wad_file(wad.Wad):ref art(r_data.Art):ref record(g_save.Record):own -> Game
+	w level_of:pass wad_file art record.map (g_save.restore record.player) record.skill record.rnd
+	current record.map clone
+	tally g_wi.begin (g_wi.Tally) false false 0
+	skill record.skill
+	didsecret record.didsecret
+	ret Game w: w:own current: current:own skill: skill didsecret: didsecret record: record:own tally: tally:own story: blank_story coming: ""
+
+fn:pub:safe begin wad_file(wad.Wad):ref art(r_data.Art):ref map_name(str):ref skill(int) -> Game
+	record record_of map_name p_setup.new_player skill 0 false
+	ret opened:pass wad_file art record:own
+
+// Enters a level and begins its record anew.
+fn:safe enter game(Game):mut wad_file(wad.Wad):ref art(r_data.Art):ref map_name(str):ref player(sim.Player):ref rnd(int)
+	record record_of map_name player game.skill rnd game.didsecret
+	w level_of:pass wad_file art record.map (g_save.restore record.player) game.skill rnd
+	game.current = map_name clone
+	game.record = record:own
+	game.w = w:own
+	game.phase = PLAYING
+
+// One tic of the level on the orders given.
+fn:pub play game(Game):mut cmd(sim.Cmd)
+	order g_save.normal cmd
+	game.record.orders add order
+	game.w.player.cmd = order
+	p_tick.tick game.w:mut
+
+// Enters the level the screens led to, with what the player brought out of the last one.
+fn:safe arrive game(Game):mut wad_file(wad.Wad):ref art(r_data.Art):ref -> bool
+	kept game.w.player clone
+	coming game.coming clone
+	enter:pass game:mut wad_file art coming kept game.w.rnd
+	ret true
+
+fn:safe tell game(Game):mut wad_file(wad.Wad):ref art(r_data.Art):ref -> bool
+	game.story = g_finale.begin wad_file game.w.commercial game.w.episode game.w.gamemap
+	if game.story.isDone
+		ret arrive:pass game:mut wad_file art
+	game.phase = TELLING
+	ret false
+
+fn:safe world_done game(Game):mut wad_file(wad.Wad):ref art(r_data.Art):ref -> bool
+	isSecret game.w.exit == 2
+	if game.w.commercial and isSecret
+		game.didsecret = true
+	if game.w.commercial and (g_finale.tells true game.w.gamemap isSecret)
+		ret tell:pass game:mut wad_file art
+	ret arrive:pass game:mut wad_file art
+
+// Seconds a level is meant to take: what the data says, or else the times of the original.
+fn par_of wad_file(wad.Wad):ref commercial(bool) episode(int) gamemap(int) -> int
+	lump wad.find wad_file "DEHACKED"
+	if lump >= 0
+		source (wad.data wad_file lump).to_text:safe or ""
+		for line in source.lines
+			bare (line.split "#").0 or ""
+			words(list<str>) []
+			for word in (bare.trim.split " ")
+				if !word.is_empty
+					words add (word clone)
+			if (words.0 or "") != "par"
+				next
+			if commercial and words.len == 3 and ((words.1 or "").to_int or 0) == gamemap
+				ret (words.2 or "").to_int or 0
+			if !commercial and words.len == 4 and ((words.1 or "").to_int or 0) == episode and ((words.2 or "").to_int or 0) == gamemap
+				ret (words.3 or "").to_int or 0
+	if commercial
+		ret ([30, 90, 120, 120, 90, 150, 120, 120, 270, 90, 210, 150, 150, 150, 210, 150, 420, 150, 210, 150, 240, 150, 180, 150, 150, 300, 330, 420, 300, 180, 120, 30]).(gamemap - 1) or 0
+	match episode
+		1 -> ret ([30, 75, 120, 90, 165, 180, 180, 30, 165]).(gamemap - 1) or 0
+		2 -> ret ([90, 90, 90, 120, 90, 360, 240, 30, 170]).(gamemap - 1) or 0
+		3 -> ret ([90, 45, 90, 150, 90, 90, 165, 30, 135]).(gamemap - 1) or 0
+		_ -> ret 0
+
+fn count_up game(Game):mut wad_file(wad.Wad):ref
+	tally g_wi.Tally episode: game.w.episode last: game.w.gamemap coming: (number_of game.coming) commercial: game.w.commercial didsecret: game.didsecret
+	tally.kills = game.w.player.killcount
+	tally.items = game.w.player.itemcount
+	tally.secrets = game.w.player.secretcount
+	tally.maxkills = game.w.totalkills
+	tally.maxitems = game.w.totalitems
+	tally.maxsecrets = game.w.totalsecret
+	tally.time = game.w.leveltime / 35
+	tally.par = par_of wad_file game.w.commercial game.w.episode game.w.gamemap
+	game.tally = g_wi.begin tally game.w.player.attackdown game.w.player.usedown game.w.rnd
+	game.phase = TALLYING
+
+fn:safe finish game(Game):mut wad_file(wad.Wad):ref art(r_data.Art):ref -> bool
+	wanted next_map game.current (game.w.exit == 2)
+	// Data without the next map keeps playing this one.
+	if (wad.find wad_file wanted) < 0
+		wanted = game.current clone
+	game.coming = wanted:own
+	if !game.w.commercial and game.w.gamemap == 9
+		game.didsecret = true
+	// The last map of an episode has its story at once, with no count.
+	if !game.w.commercial and game.w.gamemap == 8
+		ret tell:pass game:mut wad_file art
+	if (wad.find wad_file "WIF") >= 0
+		count_up game:mut wad_file
+		ret false
+	ret world_done:pass game:mut wad_file art
+
+// What follows from the tic just played. True when a level was entered.
+fn:pub:safe move_on game(Game):mut wad_file(wad.Wad):ref art(r_data.Art):ref -> bool
+	if game.w.player.state == sim.PST_REBORN
+		// The row of random numbers goes on, as in the original.
+		current game.current clone
+		enter:pass game:mut wad_file art current p_setup.new_player game.w.rnd
+		ret true
+	if game.w.exit != 0
+		ret finish:pass game:mut wad_file art
+	ret false
+
+// One tic of the screens between levels. True when a level was entered.
+fn:pub:safe look_on game(Game):mut wad_file(wad.Wad):ref art(r_data.Art):ref cmd(sim.Cmd) -> bool
+	if game.phase == TALLYING
+		g_wi.tick game.tally:mut cmd
+		if game.tally.isDone
+			ret world_done:pass game:mut wad_file art
+	elif game.phase == TELLING
+		g_finale.tick game.story:mut cmd
+		if game.story.isDone
+			// After the thirtieth map the original calls its cast, which is not ported.
+			if game.w.commercial and game.w.gamemap == 30
+				game.isOver = true
+				ret false
+			ret arrive:pass game:mut wad_file art
+	ret false
+
+// What the screens want heard in this tic.
+fn:pub heard game(Game):ref -> list<int>
+	if game.phase == TALLYING
+		ret game.tally.sounds clone
+	if game.phase == TELLING
+		ret game.story.sounds clone
+	ret []
+
+fn:pub show game(Game):ref screen(video.Screen):mut wad_file(wad.Wad):ref
+	if game.phase == TALLYING
+		g_wi.draw game.tally screen:mut wad_file
+	elif game.phase == TELLING
+		g_finale.draw game.story screen:mut wad_file
+
+fn:pub slot_path slot(int) -> str
+	ret "saves/slot{slot}.sav"
+
+fn:safe read_saved path(str):ref -> g_save.Saved
+	file io.open:pass path
+	bytes file:mut.read_all:pass
+	ret g_save.unpack:pass bytes
+
+fn:pub:safe save game(Game):ref path(str):ref
+	folder fs.parent path
+	if !folder.is_empty
+		fs.mkdir:pass folder
+	file io.create:pass path
+	file:mut.write:pass (g_save.pack game.record (g_save.mark game.w))
+
+// Builds the level again and plays every order of the saved game.
+fn:pub:safe load wad_file(wad.Wad):ref art(r_data.Art):ref path(str):ref -> Game
+	saved read_saved:pass path
+	game opened:pass wad_file art (saved.record clone)
+	// `play` adds what it runs to the record, so the record is played from the saved copy.
+	game.record.orders.clear
+	for order in saved.record.orders
+		play game:mut order
+		game.w.sounds.clear
+	if (g_save.mark game.w) != saved.seen
+		fail Error "save" "the saved game plays out differently in this version"
+	ret game
+
+fn two n(int) -> str
+	ret "0{n}" if n < 10 else "{n}"
+
+// What a slot shows in the menu.
+fn:pub label slot(int) -> str
+	saved read_saved:safe (slot_path slot)
+		on_fail _
+			ret "{slot}  EMPTY"
+	seconds saved.record.orders.len / 35
+	ret "{slot}  {saved.record.map}  {seconds / 60}:{two (seconds % 60)}"
+
+// Plays on the built-in map, saves, loads and compares the two worlds.
+fn:safe comes_back -> bool
+	data wad.parse:pass testmap.build
+	art r_data.load:pass data
+	game begin:pass data art "MAP01" sim.SK_MEDIUM
+	for i in 1..300
+		play game:mut (sim.Cmd forwardmove: 25 angleturn: (-640 if i % 70 < 20 else 0) buttons: (1 if i > 100 else 0))
+		game.w.sounds.clear
+	folder fs.new_temp_dir:pass "gehenna"
+	path fs.join [folder clone, "slot.sav"]
+	save:pass game path
+	back load:pass data art path
+	fs.remove:pass path
+	fs.remove:pass folder
+	ret (g_dump.state_line back.w 0) == (g_dump.state_line game.w 0) and back.record.orders.len == 300
+
+test "a saved game comes back to the same world"
+	assert (comes_back:safe or false)
+
+test "maps follow one another, the secret ones aside"
+	assert (next_map "MAP01" false) == "MAP02"
+	assert (next_map "MAP09" false) == "MAP10"
+	assert (next_map "MAP15" true) == "MAP31"
+	assert (next_map "MAP31" false) == "MAP16"
+	assert (next_map "E1M1" false) == "E1M2"
+	assert (next_map "E1M3" true) == "E1M9"
+	assert (next_map "E1M9" false) == "E1M4"
+	assert (next_map "E1M8" false) == "E2M1"
+	assert (next_map "E4M8" false) == "E1M1"
+	assert (sky_of "E3M2") == "SKY3"
+	assert (sky_of "MAP11") == "SKY1"
+	assert (sky_of "MAP12") == "SKY2"
+	assert (sky_of "MAP30") == "SKY3"

@@ -1,0 +1,209 @@
+// The story after the last level of an episode, typed over a tiled floor, and the picture
+// that follows. Ported from f_finale.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+// The words and the pictures are those of the data; data without words shows none.
+use src/info
+use src/sim
+use src/video
+use src/wad
+
+LETTER_TICS:const 3
+LINGER_TICS:const 250
+LINE_TALL:const 11
+MARGIN:const 10
+FLAT_SIZE:const 64
+
+struct:pub Finale
+	commercial(bool):pub false
+	episode(int):pub 1
+	gamemap(int):pub 1
+	// What lies under the words.
+	floor(str):pub
+	words(str):pub
+	// 0 the words are typed, 1 the picture is shown.
+	stage(int):pub 0
+	count(int):pub 0
+	isDone(bool):pub false
+	sounds(list<int>):pub
+
+// The value of `key` in the block of words of the data, or nothing. A line that ends in a
+// backslash goes on with the next one, and `\n` stands for a new line.
+fn:pub entry source(str):ref key(str):ref -> str
+	value ""
+	isTaking false
+	for line in source.lines
+		text line.trim
+		if !isTaking
+			sides text.split "="
+			name (sides.0 or "").trim
+			if name != key or sides.len < 2
+				next
+			head sides.0 or ""
+			text = (text.replace "{head}=" "").trim
+			isTaking = true
+		if text.ends "\\"
+			piece text.trim_end "\\"
+			value = "{value}{piece}"
+		else
+			value = "{value}{text}"
+			break
+	ret value.replace "\\n" "\n"
+
+fn words_of wad_file(wad.Wad):ref key(str):ref -> str
+	lump wad.find wad_file "DEHACKED"
+	if lump < 0
+		ret ""
+	source (wad.data wad_file lump).to_text:safe or ""
+	ret entry source key
+
+// Only some levels of the numbered maps have a story after them.
+fn chapter gamemap(int) -> int
+	match gamemap
+		6 -> ret 1
+		11 -> ret 2
+		20 -> ret 3
+		30 -> ret 4
+		15 -> ret 5
+		31 -> ret 6
+		_ -> ret 0
+
+fn:pub tells commercial(bool) gamemap(int) isSecret(bool) -> bool
+	if !commercial
+		ret gamemap == 8
+	if gamemap == 15 or gamemap == 31
+		ret isSecret
+	ret (chapter gamemap) > 0
+
+fn:pub begin wad_file(wad.Wad):ref commercial(bool) episode(int) gamemap(int) -> Finale
+	floor "F_SKY1"
+	words ""
+	if commercial
+		part chapter gamemap
+		floors ["SLIME16", "RROCK14", "RROCK07", "RROCK17", "RROCK13", "RROCK19"]
+		floor = (floors.(part - 1) or "F_SKY1") clone
+		words = words_of wad_file "C{part}TEXT"
+	else
+		floors ["FLOOR4_8", "SFLR6_1", "MFLR8_4", "MFLR8_3"]
+		floor = (floors.(episode - 1) or "F_SKY1") clone
+		words = words_of wad_file "E{episode}TEXT"
+	story Finale commercial: commercial episode: episode gamemap: gamemap floor: floor:own words: words:own sounds: []
+	if story.words.is_empty
+		if commercial
+			story.isDone = true
+		else
+			story.stage = 1
+	ret story
+
+// How long the picture stays before a press is listened to.
+SETTLE_TICS:const 105
+
+fn:pub tick story(Finale):mut cmd(sim.Cmd)
+	story.sounds.clear
+	isPressed cmd.buttons % 4 != 0
+	if story.commercial and story.count > 50 and isPressed
+		story.isDone = true
+	story.count += 1
+	if story.commercial
+		ret
+	if story.stage == 0
+		if story.count > story.words.len * LETTER_TICS + LINGER_TICS
+			story.stage = 1
+			story.count = 0
+	elif story.count > SETTLE_TICS and isPressed
+		// The original stays on the picture; here a press leads on to the next episode.
+		story.isDone = true
+	// The last picture of the third episode is put together piece by piece, with a shot each.
+	if story.stage == 1 and story.episode == 3 and story.count >= 1180 and story.count <= 1210 and (story.count - 1180) % 5 == 0
+		story.sounds add info.SFX_PISTOL
+
+fn spot wad_file(wad.Wad):ref name(str):ref -> int
+	lump wad.find wad_file name
+	if lump < 0
+		ret -1
+	ret wad.lump_start wad_file lump
+
+fn stamp screen(video.Screen):mut wad_file(wad.Wad):ref name(str):ref x(int) y(int)
+	at spot wad_file name
+	if at >= 0
+		video.draw_patch screen:mut wad_file.bytes at x y
+
+fn tile screen(video.Screen):mut wad_file(wad.Wad):ref name(str):ref
+	at spot wad_file name
+	lump wad.find wad_file name
+	isFlat lump >= 0 and (wad.lump_size wad_file lump) >= FLAT_SIZE * FLAT_SIZE
+	for y in 0..(video.SCREENHEIGHT - 1)
+		for x in 0..(video.SCREENWIDTH - 1)
+			color 0
+			if isFlat
+				color = wad.u8_at wad_file.bytes (at + (y % FLAT_SIZE) * FLAT_SIZE + x % FLAT_SIZE)
+			video.put screen:mut x y (color.to_u8:safe or 0)
+
+// The words so far, letter by letter, in the small letters of the data.
+fn type_words story(Finale):ref screen(video.Screen):mut wad_file(wad.Wad):ref
+	left MARGIN
+	top MARGIN
+	shown ((story.count - 10) / LETTER_TICS) max 0
+	upper story.words.upper
+	for i, letter in upper.to_buf
+		if i >= shown
+			break
+		code letter.to_int
+		if code == 10
+			left = MARGIN
+			top += LINE_TALL
+			next
+		at -1
+		if code >= 33 and code <= 95
+			at = spot wad_file "STCFN0{code}"
+		if at < 0
+			left += 4
+			next
+		width wad.i16_at wad_file.bytes at
+		if left + width > video.SCREENWIDTH
+			break
+		video.draw_patch screen:mut wad_file.bytes at left top
+		left += width
+
+// The third episode ends on a view that slides sideways.
+fn slide story(Finale):ref screen(video.Screen):mut wad_file(wad.Wad):ref
+	scrolled ((320 - (story.count - 230) / 2) min 320) max 0
+	stamp screen:mut wad_file "PFUB2" (0 - scrolled) 0
+	stamp screen:mut wad_file "PFUB1" (320 - scrolled) 0
+	if story.count < 1130
+		ret
+	piece 0 if story.count < 1180 else (((story.count - 1180) / 5) min 6)
+	stamp screen:mut wad_file "END{piece}" ((video.SCREENWIDTH - 13 * 8) / 2) ((video.SCREENHEIGHT - 8 * 8) / 2)
+
+fn:pub draw story(Finale):ref screen(video.Screen):mut wad_file(wad.Wad):ref
+	if story.stage == 0 or story.commercial
+		tile screen:mut wad_file story.floor
+		type_words story screen:mut wad_file
+		ret
+	if story.episode == 1
+		// Data with a fourth episode closes the first one with its credits.
+		stamp screen:mut wad_file ("CREDIT" if (wad.find wad_file "E4M1") >= 0 else "HELP2") 0 0
+	elif story.episode == 2
+		stamp screen:mut wad_file "VICTORY2" 0 0
+	elif story.episode == 3
+		slide story screen:mut wad_file
+	else
+		stamp screen:mut wad_file "ENDPIC" 0 0
+
+test "a value goes over several lines"
+	source "A = one\n\t\t\nB = two \\\\n\\\n   three\nC = four\n"
+	assert (entry source "A") == "one"
+	assert (entry source "C") == "four"
+	assert (entry source "D") == ""
+
+test "which levels are followed by a story"
+	assert (tells false 8 false) and !(tells false 7 false)
+	assert (tells true 6 false) and !(tells true 7 false)
+	assert (tells true 15 true) and !(tells true 15 false)
+
+test "the words give way to the picture, and a press leads on"
+	story Finale words: "AB" sounds: []
+	for _ in 1..(2 * LETTER_TICS + LINGER_TICS + 1)
+		tick story:mut (sim.Cmd buttons: 1)
+	assert story.stage == 1 and !story.isDone
+	for _ in 1..(SETTLE_TICS + 1)
+		tick story:mut (sim.Cmd buttons: 1)
+	assert story.isDone

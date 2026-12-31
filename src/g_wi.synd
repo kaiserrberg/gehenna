@@ -1,0 +1,398 @@
+// The screens between two levels: what was done on the one left, and where the next lies.
+// Ported from wi_stuff.c, Copyright (C) 1993-1996 by id Software, Inc. (GPL-2.0).
+// The pictures are those of the data.
+use src/info
+use src/sim
+use src/video
+use src/wad
+
+SECOND:const 35
+COUNTING:const 0
+SHOWING:const 1
+LEAVING:const 2
+// The steps of the count; the odd ones are pauses.
+DONE_COUNTING:const 10
+STATS_X:const 50
+STATS_Y:const 50
+TIME_X:const 16
+TIME_Y:const 168
+TITLE_Y:const 2
+
+struct:pub:copy Tally
+	episode(int):pub 1
+	last(int):pub 1
+	coming(int):pub 1
+	commercial(bool):pub false
+	didsecret(bool):pub false
+	kills(int):pub 0
+	items(int):pub 0
+	secrets(int):pub 0
+	maxkills(int):pub 1
+	maxitems(int):pub 1
+	maxsecrets(int):pub 1
+	// Both in seconds.
+	time(int):pub 0
+	par(int):pub 0
+
+struct:pub Intermission
+	tally(Tally):pub
+	stage(int):pub 0
+	step(int):pub 1
+	wait(int):pub 35
+	count(int):pub 0
+	age(int):pub 0
+	// What the count shows so far, -1 for nothing yet.
+	kills(int):pub -1
+	items(int):pub -1
+	secrets(int):pub -1
+	time(int):pub -1
+	par(int):pub -1
+	isHurried(bool):pub false
+	attackdown(bool):pub false
+	usedown(bool):pub false
+	isPointing(bool):pub false
+	isDone(bool):pub false
+	// The moving parts of the map: when each changes next and which picture it shows.
+	due(list<int>):pub
+	frames(list<int>):pub
+	seed(int):pub 0
+	// What the last tic wants heard.
+	sounds(list<int>):pub
+
+// Of the moving parts of one episode: period, pictures, x, y, and the level that wakes it.
+// A level of 0 moves always.
+fn parts episode(int) -> list<list<int>>
+	match episode
+		1 -> ret [[11, 3, 224, 104, 0], [11, 3, 184, 160, 0], [11, 3, 112, 136, 0], [11, 3, 72, 112, 0], [11, 3, 88, 96, 0], [11, 3, 64, 48, 0], [11, 3, 192, 40, 0], [11, 3, 136, 16, 0], [11, 3, 80, 16, 0], [11, 3, 64, 24, 0]]
+		2 -> ret [[11, 1, 128, 136, 1], [11, 1, 128, 136, 2], [11, 1, 128, 136, 3], [11, 1, 128, 136, 4], [11, 1, 128, 136, 5], [11, 1, 128, 136, 6], [11, 1, 128, 136, 7], [11, 3, 192, 144, 8], [11, 1, 128, 136, 8]]
+		3 -> ret [[11, 3, 104, 168, 0], [11, 3, 40, 136, 0], [11, 3, 160, 96, 0], [11, 3, 104, 80, 0], [11, 3, 120, 32, 0], [8, 3, 40, 0, 0]]
+		_ -> ret []
+
+// Where every level of an episode lies on its map.
+fn places episode(int) -> list<list<int>>
+	match episode
+		1 -> ret [[185, 164], [148, 143], [69, 122], [209, 102], [116, 89], [166, 55], [71, 56], [135, 29], [71, 24]]
+		2 -> ret [[254, 25], [97, 50], [188, 64], [128, 78], [214, 92], [133, 130], [208, 136], [148, 140], [235, 158]]
+		3 -> ret [[156, 168], [48, 154], [174, 95], [265, 75], [130, 48], [279, 23], [198, 48], [140, 25], [281, 136]]
+		_ -> ret []
+
+// The random numbers of the screens, apart from those of the game.
+fn roll wi(Intermission):mut -> int
+	wi.seed = (wi.seed * 1103515245 + 12345) % 2147483648
+	ret wi.seed / 65536
+
+fn moving_parts wi(Intermission):ref -> list<list<int>>
+	if wi.tally.commercial
+		ret []
+	ret parts wi.tally.episode
+
+fn wake wi(Intermission):mut
+	due(list<int>) []
+	frames(list<int>) []
+	for part in (moving_parts wi)
+		period part.0 or 11
+		always (part.4 or 0) == 0
+		due add (wi.age + 1 + ((roll wi:mut) % period if always else 0))
+		frames add -1
+	wi.due = due:own
+	wi.frames = frames:own
+
+fn move_parts wi(Intermission):mut
+	all moving_parts wi
+	for i, part in all
+		if (wi.due.(i) or 0) != wi.age
+			next
+		period part.0 or 11
+		pictures part.1 or 1
+		level part.4 or 0
+		shown wi.frames.(i) or -1
+		if level == 0
+			shown = (shown + 1) % pictures
+		else
+			// The eighth part of the second episode waits for the count to end.
+			if (wi.stage == COUNTING and i == 7) or wi.tally.coming != level
+				next
+			shown = (shown + 1) min (pictures - 1)
+		wi.frames.set_at:safe i shown
+			on_fail _
+				next
+		wi.due.set_at:safe i (wi.age + period)
+			on_fail _
+				next
+
+fn percent done(int) of(int) -> int
+	ret done * 100 / (of max 1)
+
+fn:pub begin tally(Tally) attackdown(bool) usedown(bool) seed(int) -> Intermission
+	wi Intermission tally: tally due: [] frames: [] sounds: [] attackdown: attackdown usedown: usedown seed: seed
+	wake wi:mut
+	ret wi
+
+// A press, not a key that is held, hurries the screens on.
+fn listen wi(Intermission):mut cmd(sim.Cmd)
+	attack cmd.buttons % 2 == 1
+	use_key (cmd.buttons / sim.BT_USE) % 2 == 1
+	if attack and !wi.attackdown
+		wi.isHurried = true
+	if use_key and !wi.usedown
+		wi.isHurried = true
+	wi.attackdown = attack
+	wi.usedown = use_key
+
+fn show_next wi(Intermission):mut
+	wi.stage = SHOWING
+	wi.isHurried = false
+	wi.count = 4 * SECOND
+	wake wi:mut
+
+fn leave wi(Intermission):mut
+	wi.stage = LEAVING
+	wi.isHurried = false
+	wi.count = 10
+
+fn tick_count wi(Intermission):mut
+	kills percent wi.tally.kills wi.tally.maxkills
+	items percent wi.tally.items wi.tally.maxitems
+	secrets percent wi.tally.secrets wi.tally.maxsecrets
+	if wi.isHurried and wi.step != DONE_COUNTING
+		wi.isHurried = false
+		wi.kills = kills
+		wi.items = items
+		wi.secrets = secrets
+		wi.time = wi.tally.time
+		wi.par = wi.tally.par
+		wi.sounds add info.SFX_BAREXP
+		wi.step = DONE_COUNTING
+	isTick wi.age % 4 == 0
+	if wi.step == 2 or wi.step == 4 or wi.step == 6
+		goal kills if wi.step == 2 else (items if wi.step == 4 else secrets)
+		now (wi.kills if wi.step == 2 else (wi.items if wi.step == 4 else wi.secrets)) + 2
+		if isTick
+			wi.sounds add info.SFX_PISTOL
+		isThere now >= goal
+		if isThere
+			now = goal
+			wi.sounds add info.SFX_BAREXP
+		if wi.step == 2
+			wi.kills = now
+		elif wi.step == 4
+			wi.items = now
+		else
+			wi.secrets = now
+		if isThere
+			wi.step += 1
+	elif wi.step == 8
+		if isTick
+			wi.sounds add info.SFX_PISTOL
+		wi.time = (wi.time + 3) min wi.tally.time
+		wi.par += 3
+		if wi.par >= wi.tally.par
+			wi.par = wi.tally.par
+			if wi.time >= wi.tally.time
+				wi.sounds add info.SFX_BAREXP
+				wi.step += 1
+	elif wi.step == DONE_COUNTING
+		if wi.isHurried
+			wi.sounds add info.SFX_SGCOCK
+			if wi.tally.commercial
+				leave wi:mut
+			else
+				show_next wi:mut
+	else
+		wi.wait -= 1
+		if wi.wait == 0
+			wi.step += 1
+			wi.wait = SECOND
+
+fn:pub tick wi(Intermission):mut cmd(sim.Cmd)
+	wi.sounds.clear
+	wi.age += 1
+	listen wi:mut cmd
+	move_parts wi:mut
+	if wi.stage == COUNTING
+		tick_count wi:mut
+	elif wi.stage == SHOWING
+		wi.count -= 1
+		if wi.count <= 0 or wi.isHurried
+			leave wi:mut
+		else
+			wi.isPointing = wi.count % 32 < 20
+	else
+		wi.count -= 1
+		wi.isPointing = true
+		if wi.count <= 0
+			wi.isDone = true
+
+fn spot wad_file(wad.Wad):ref name(str):ref -> int
+	lump wad.find wad_file name
+	if lump < 0
+		ret -1
+	ret wad.lump_start wad_file lump
+
+fn stamp screen(video.Screen):mut wad_file(wad.Wad):ref name(str):ref x(int) y(int)
+	at spot wad_file name
+	if at >= 0
+		video.draw_patch screen:mut wad_file.bytes at x y
+
+// The width and the height a picture states, 0 for one that is not there.
+fn wide wad_file(wad.Wad):ref name(str):ref -> int
+	at spot wad_file name
+	if at < 0
+		ret 0
+	ret wad.i16_at wad_file.bytes at
+
+fn tall wad_file(wad.Wad):ref name(str):ref -> int
+	at spot wad_file name
+	if at < 0
+		ret 0
+	ret wad.i16_at wad_file.bytes (at + 2)
+
+fn centred screen(video.Screen):mut wad_file(wad.Wad):ref name(str):ref y(int)
+	stamp screen:mut wad_file name ((video.SCREENWIDTH - (wide wad_file name)) / 2) y
+
+fn two n(int) -> str
+	ret "0{n}" if n < 10 else "{n}"
+
+// The name of a level as a picture.
+fn level_name tally(Tally) level(int) -> str
+	if tally.commercial
+		ret "CWILV{two (level - 1)}"
+	ret "WILV{tally.episode - 1}{level - 1}"
+
+// Draws the digits of `n` leftwards from x; `digits` of -1 takes what the number needs.
+fn number screen(video.Screen):mut wad_file(wad.Wad):ref x(int) y(int) n(int) digits(int) -> int
+	left digits
+	if left < 0
+		left = 1
+		rest n / 10
+		while rest > 0
+			left += 1
+			rest /= 10
+	step wide wad_file "WINUM0"
+	at x
+	value n
+	for _ in 1..left
+		at -= step
+		stamp screen:mut wad_file "WINUM{value % 10}" at y
+		value /= 10
+	ret at
+
+fn share screen(video.Screen):mut wad_file(wad.Wad):ref x(int) y(int) value(int)
+	if value < 0
+		ret
+	stamp screen:mut wad_file "WIPCNT" x y
+	_ number screen:mut wad_file x y value -1
+
+fn clock screen(video.Screen):mut wad_file(wad.Wad):ref x(int) y(int) seconds(int)
+	if seconds < 0
+		ret
+	if seconds > 61 * 59
+		stamp screen:mut wad_file "WISUCKS" (x - (wide wad_file "WISUCKS")) y
+		ret
+	per 1
+	at x
+	loop
+		at = (number screen:mut wad_file at y ((seconds / per) % 60) 2) - (wide wad_file "WICOLON")
+		per *= 60
+		if per == 60 or seconds / per > 0
+			stamp screen:mut wad_file "WICOLON" at y
+		if seconds / per == 0
+			break
+
+fn backdrop wi(Intermission):ref screen(video.Screen):mut wad_file(wad.Wad):ref
+	isMap !wi.tally.commercial and wi.tally.episode <= 3
+	stamp screen:mut wad_file ("WIMAP{wi.tally.episode - 1}" if isMap else "INTERPIC") 0 0
+	all moving_parts wi
+	for i, part in all
+		shown wi.frames.(i) or -1
+		if shown < 0
+			next
+		// The last part of the second episode borrows the pictures of the fifth.
+		source 4 if wi.tally.episode == 2 and i == 8 else i
+		stamp screen:mut wad_file "WIA{wi.tally.episode - 1}{two source}{two shown}" (part.2 or 0) (part.3 or 0)
+
+// A mark on the map, in the first of its shapes that fits on the screen.
+fn mark_place screen(video.Screen):mut wad_file(wad.Wad):ref episode(int) level(int) names(list<str>):ref
+	all places episode
+	place all.(level - 1) or ret
+	x place.0 or 0
+	y place.1 or 0
+	for name in names
+		at spot wad_file name
+		if at < 0
+			next
+		left x - (wad.i16_at wad_file.bytes (at + 4))
+		top y - (wad.i16_at wad_file.bytes (at + 6))
+		if left >= 0 and left + (wad.i16_at wad_file.bytes at) < video.SCREENWIDTH and top >= 0 and top + (wad.i16_at wad_file.bytes (at + 2)) < video.SCREENHEIGHT
+			video.draw_patch screen:mut wad_file.bytes at x y
+			break
+
+fn draw_count wi(Intermission):ref screen(video.Screen):mut wad_file(wad.Wad):ref
+	backdrop wi screen:mut wad_file
+	name level_name wi.tally wi.tally.last
+	centred screen:mut wad_file name TITLE_Y
+	centred screen:mut wad_file "WIF" (TITLE_Y + 5 * (tall wad_file name) / 4)
+	line 3 * (tall wad_file "WINUM0") / 2
+	right video.SCREENWIDTH - STATS_X
+	stamp screen:mut wad_file "WIOSTK" STATS_X STATS_Y
+	share screen:mut wad_file right STATS_Y wi.kills
+	stamp screen:mut wad_file "WIOSTI" STATS_X (STATS_Y + line)
+	share screen:mut wad_file right (STATS_Y + line) wi.items
+	stamp screen:mut wad_file "WISCRT2" STATS_X (STATS_Y + 2 * line)
+	share screen:mut wad_file right (STATS_Y + 2 * line) wi.secrets
+	stamp screen:mut wad_file "WITIME" TIME_X TIME_Y
+	clock screen:mut wad_file (video.SCREENWIDTH / 2 - TIME_X) TIME_Y wi.time
+	if wi.tally.commercial or wi.tally.episode <= 3
+		stamp screen:mut wad_file "WIPAR" (video.SCREENWIDTH / 2 + TIME_X) TIME_Y
+		clock screen:mut wad_file (video.SCREENWIDTH - TIME_X) TIME_Y wi.par
+
+fn draw_next wi(Intermission):ref screen(video.Screen):mut wad_file(wad.Wad):ref
+	backdrop wi screen:mut wad_file
+	tally wi.tally
+	if !tally.commercial and tally.episode <= 3
+		// Back from the secret level, the way so far ends before the one to come.
+		reached tally.coming - 1 if tally.last == 9 else tally.last
+		for level in 1..reached
+			mark_place screen:mut wad_file tally.episode level ["WISPLAT"]
+		if tally.didsecret
+			mark_place screen:mut wad_file tally.episode 9 ["WISPLAT"]
+		if wi.isPointing
+			mark_place screen:mut wad_file tally.episode tally.coming ["WIURH0", "WIURH1"]
+	if !tally.commercial or tally.coming != 31
+		name level_name tally tally.coming
+		centred screen:mut wad_file "WIENTER" TITLE_Y
+		centred screen:mut wad_file name (TITLE_Y + 5 * (tall wad_file name) / 4)
+
+fn:pub draw wi(Intermission):ref screen(video.Screen):mut wad_file(wad.Wad):ref
+	if wi.stage == COUNTING
+		draw_count wi screen:mut wad_file
+	else
+		draw_next wi screen:mut wad_file
+
+fn ticks wi(Intermission):mut count(int) cmd(sim.Cmd)
+	for _ in 1..count
+		tick wi:mut cmd
+
+test "the count climbs to what was done and waits for a press"
+	wi begin (Tally kills: 3 maxkills: 4 items: 1 maxitems: 1 time: 90 par: 30) false false 1
+	ticks wi:mut 600 (sim.Cmd)
+	assert wi.step == DONE_COUNTING
+	assert wi.kills == 75 and wi.items == 100 and wi.secrets == 0
+	assert wi.time == 90 and wi.par == 30
+	assert wi.stage == COUNTING and !wi.isDone
+
+test "two presses take an episode from the count to the next level"
+	wi begin (Tally kills: 1 maxkills: 1) true true 1
+	// A key still held from the exit does nothing.
+	ticks wi:mut 1 (sim.Cmd buttons: 2)
+	assert !wi.isHurried
+	ticks wi:mut 1 (sim.Cmd)
+	ticks wi:mut 1 (sim.Cmd buttons: 2)
+	assert wi.step == DONE_COUNTING and wi.kills == 100
+	ticks wi:mut 1 (sim.Cmd)
+	ticks wi:mut 1 (sim.Cmd buttons: 1)
+	assert wi.stage == SHOWING
+	ticks wi:mut 1 (sim.Cmd)
+	ticks wi:mut 1 (sim.Cmd buttons: 1)
+	ticks wi:mut 10 (sim.Cmd)
+	assert wi.isDone

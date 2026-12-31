@@ -1,0 +1,169 @@
+// A saved game is the player as the level was entered and every order given since. The game
+// is deterministic, so playing the orders again brings back the same world, to the tic.
+// The original writes the world itself (p_saveg.c); a pool of objects cannot be written here.
+use std/mem
+use src/wad
+use src/sim
+use src/p_setup
+
+// "GSAV" read as a little-endian number.
+MAGIC:const 1447121735
+// Raised whenever a change makes the same orders play differently.
+VERSION:const 1
+WEAPONS:const 9
+AMMOS:const 4
+
+struct:pub Record
+	map(str):pub
+	skill(int):pub
+	// The row of random numbers as the level was entered.
+	rnd(int):pub
+	didsecret(bool):pub
+	// What the player brought along, in the order `carried` gives.
+	player(list<int>):pub
+	orders(list<sim.Cmd>):pub
+
+// What a player takes from one level into the next.
+fn:pub carried player(sim.Player):ref -> list<int>
+	out [player.health, player.armorpoints, player.armortype, player.readyweapon, player.pendingweapon, player.cheats]
+	out add (1 if player.backpack else 0)
+	out add (1 if player.attackdown else 0)
+	out add (1 if player.usedown else 0)
+	for i in 0..(WEAPONS - 1)
+		out add (player.weaponowned.(i) or 0)
+	for i in 0..(AMMOS - 1)
+		out add (player.ammo.(i) or 0)
+	for i in 0..(AMMOS - 1)
+		out add (player.maxammo.(i) or 0)
+	ret out
+
+fn:pub restore kept(list<int>):ref -> sim.Player
+	player p_setup.new_player
+	player.health = kept.0 or 100
+	player.armorpoints = kept.1 or 0
+	player.armortype = kept.2 or 0
+	player.readyweapon = kept.3 or 1
+	player.pendingweapon = kept.4 or 1
+	player.cheats = kept.5 or 0
+	player.backpack = (kept.6 or 0) != 0
+	player.attackdown = (kept.7 or 0) != 0
+	player.usedown = (kept.8 or 0) != 0
+	owned(list<int>) []
+	for i in 0..(WEAPONS - 1)
+		owned add (kept.(9 + i) or 0)
+	ammo(list<int>) []
+	most(list<int>) []
+	for i in 0..(AMMOS - 1)
+		ammo add (kept.(9 + WEAPONS + i) or 0)
+		most add (kept.(9 + WEAPONS + AMMOS + i) or 0)
+	player.weaponowned = owned:own
+	player.ammo = ammo:own
+	player.maxammo = most:own
+	ret player
+
+// The order as it is written down. A game must run on this, not on what was pressed, or
+// the replay of a save could differ.
+fn:pub normal cmd(sim.Cmd) -> sim.Cmd
+	out cmd
+	out.forwardmove = (cmd.forwardmove max -127) min 127
+	out.sidemove = (cmd.sidemove max -127) min 127
+	// Only the low sixteen bits of a turn reach the angle.
+	out.angleturn = ((cmd.angleturn % 65536) + 65536) % 65536
+	out.buttons = cmd.buttons % 256
+	ret out
+
+// A short print of the world, to tell a replay that went another way.
+fn:pub mark w(sim.World):ref -> int
+	mo sim.body w w.player.mo
+	sum 7
+	for value in [w.leveltime, w.rnd, w.player.health, w.player.killcount, w.thinkers.len, mo.x, mo.y, mo.z, mo.angle]
+		sum = (sum * 31 + value) % 2147483647
+	ret sum
+
+fn put_byte out(buf<u8>):mut value(int)
+	out.add ((((value % 256) + 256) % 256).to_u8:safe or 0)
+
+fn signed byte(int) -> int
+	ret byte - 256 if byte > 127 else byte
+
+fn:pub pack record(Record):ref seen(int) -> buf<u8>
+	out(buf<u8>) buf<u8>
+	wad.put_i32 out:mut MAGIC
+	put_byte out:mut VERSION
+	put_byte out:mut record.skill
+	put_byte out:mut (1 if record.didsecret else 0)
+	name record.map.to_buf
+	put_byte out:mut name.len
+	out.add name
+	wad.put_i32 out:mut record.rnd
+	put_byte out:mut record.player.len
+	for value in record.player
+		wad.put_i32 out:mut value
+	wad.put_i32 out:mut record.orders.len
+	for cmd in record.orders
+		put_byte out:mut cmd.forwardmove
+		put_byte out:mut cmd.sidemove
+		put_byte out:mut (cmd.angleturn % 256)
+		put_byte out:mut (cmd.angleturn / 256)
+		put_byte out:mut cmd.buttons
+	wad.put_i32 out:mut seen
+	ret out
+
+struct:pub Saved
+	record(Record):pub
+	seen(int):pub
+
+fn:pub:safe unpack bytes(buf<u8>):ref -> Saved
+	if bytes.len < 12 or (wad.i32_at bytes 0) != MAGIC
+		fail Error "save" "this is not a saved game"
+	if (wad.u8_at bytes 4) != VERSION
+		fail Error "save" "the game was saved by another version"
+	skill wad.u8_at bytes 5
+	didsecret (wad.u8_at bytes 6) != 0
+	long wad.u8_at bytes 7
+	letters bytes.slice 8 long or (buf<u8>)
+	map_name letters.to_text:safe or ""
+	at 8 + long
+	rnd wad.i32_at bytes at
+	count wad.u8_at bytes (at + 4)
+	at += 5
+	player(list<int>) []
+	for i in 0..(count - 1)
+		player add (wad.i32_at bytes (at + i * 4))
+	at += count * 4
+	total wad.i32_at bytes at
+	at += 4
+	// The orders and the print after them must be all there.
+	if map_name.is_empty or total < 0 or at + total * 5 + 4 != bytes.len
+		fail Error "save" "the saved game is cut short"
+	orders(list<sim.Cmd>) []
+	for i in 0..(total - 1)
+		one at + i * 5
+		turn (wad.u8_at bytes (one + 2)) + (wad.u8_at bytes (one + 3)) * 256
+		orders add (sim.Cmd forwardmove: (signed (wad.u8_at bytes one)) sidemove: (signed (wad.u8_at bytes (one + 1))) angleturn: turn buttons: (wad.u8_at bytes (one + 4)))
+	seen wad.i32_at bytes (at + total * 5)
+	record Record map: map_name:own skill: skill rnd: rnd didsecret: didsecret player: player:own orders: orders:own
+	ret Saved record: record:own seen: seen
+
+test "a saved game is read back as it was written"
+	player p_setup.new_player
+	player.health = 61
+	player.backpack = true
+	orders [sim.Cmd forwardmove: 50 sidemove: -40 angleturn: 64256 buttons: 3]
+	record Record map: "E1M2" skill: 3 rnd: 17 didsecret: true player: (carried player) orders: orders:own
+	bytes pack record -5
+	back unpack:safe bytes or (Saved record: (Record map: "" skill: 0 rnd: 0 didsecret: false player: [] orders: []) seen: 0)
+	assert back.record.map == "E1M2"
+	assert back.record.skill == 3
+	assert back.record.rnd == 17
+	assert back.record.didsecret
+	assert back.seen == -5
+	cmd back.record.orders.0 or (sim.Cmd)
+	assert cmd.forwardmove == 50 and cmd.sidemove == -40
+	assert cmd.angleturn == 64256 and cmd.buttons == 3
+	again restore back.record.player
+	assert again.health == 61 and again.backpack
+
+test "a turn keeps what reaches the angle"
+	cmd normal (sim.Cmd angleturn: -640)
+	assert cmd.angleturn == 64896

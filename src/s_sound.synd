@@ -41,6 +41,13 @@ fn:pub load wad_file(wad.Wad):ref -> Bank
 		has add found
 	ret Bank sounds:own has:own
 
+// A sound of the screens, from no place in the world.
+fn:pub ping bank(Bank):ref sfx(int) volume(float)
+	if !(bank.has.(sfx) or false)
+		ret
+	sound bank.sounds.(sfx) or ret
+	_ audio.play sound volume: volume
+
 // Plays what started in the last tic, and forgets it.
 fn:pub play bank(Bank):ref w(sim.World):mut volume(float)
 	hands w.player.mo
